@@ -610,6 +610,27 @@ function(ollama_add_mlx_build name)
             CMAKE_PREFIX_PATH)
         ollama_append_cache_arg_if_set(_cmake_args ${_arg})
     endforeach()
+    # MLX's own FetchContent dependencies are not part of ollama's forward list
+    # above. An offline/local-source build must pass them through explicitly or
+    # MLX will try to download them (which fails on this host: direct GitHub
+    # clones time out and release-asset URLs are blocked).
+    # MLX_USE_CCACHE must be forwarded too: with it ON, ccache is injected as
+    # CMAKE_CXX_COMPILER_LAUNCHER and on this host it reports success without
+    # writing the object file, so mlx_version.dir/version.cpp.obj never appears
+    # and the link fails with LNK1181.
+    foreach(_arg IN ITEMS
+            FETCHCONTENT_SOURCE_DIR_OPENBLAS
+            FETCHCONTENT_SOURCE_DIR_JSON
+            FETCHCONTENT_SOURCE_DIR_CUTLASS
+            FETCHCONTENT_SOURCE_DIR_CCCL
+            FETCHCONTENT_SOURCE_DIR_FMT
+            FETCHCONTENT_SOURCE_DIR_NVTX3
+            FETCHCONTENT_SOURCE_DIR_CUDNN
+            FETCHCONTENT_SOURCE_DIR_DLFCN-WIN32
+            FETCHCONTENT_FULLY_DISCONNECTED
+            MLX_USE_CCACHE)
+        ollama_append_cache_arg_if_set(_cmake_args ${_arg})
+    endforeach()
 
     if(APPLE)
         if(CMAKE_OSX_ARCHITECTURES)
