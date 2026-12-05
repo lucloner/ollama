@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index fbac41fdb..6c2080811 100644
+index 01c07a3df..98bb6855d 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -181,7 +181,11 @@ static bool ggml_cuda_fusion_disabled() {
@@ -267,7 +267,7 @@ index fbac41fdb..6c2080811 100644
  #endif
          }
          CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
-@@ -3062,6 +3278,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+@@ -3063,6 +3279,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
              return false;
  #else
              CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(dst), cuda_ctx_src->stream()));
@@ -275,20 +275,21 @@ index fbac41fdb..6c2080811 100644
  #endif // GGML_CUDA_NO_PEER_COPY
          }
  
+
 diff --git a/tools/server/server.cpp b/tools/server/server.cpp
-index de5bea8b4..63de303a6 100644
+index 1d1774ab5..652c458fc 100644
 --- a/tools/server/server.cpp
 +++ b/tools/server/server.cpp
-@@ -352,7 +352,11 @@ static void server_install_signal_handlers() {
-     sigaction(SIGTERM, &sigint_action, NULL);
+@@ -381,7 +381,11 @@ struct server_signal_handlers {
+         sigaction(SIGTERM, &sigint_action, NULL);
  #elif defined (_WIN32)
-     auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
--        return (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) ? (signal_handler(SIGINT), true) : false;
-+        // CTRL_CLOSE_EVENT fires when the console window is closed. Without it
-+        // the server keeps running as an orphan, holding on to the GPU memory
-+        // and the port until the process is killed by hand.
-+        return (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT)
-+               ? (signal_handler(SIGINT), true) : false;
-     };
-     SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
+         auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
+-            return (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) ? (signal_handler(SIGINT), true) : false;
++            // CTRL_CLOSE_EVENT fires when the console window is closed. Without it
++            // the server keeps running as an orphan, holding on to the GPU memory
++            // and the port until the process is killed by hand.
++            return (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT)
++                   ? (signal_handler(SIGINT), true) : false;
+         };
+         SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
  #endif
