@@ -472,6 +472,8 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 
 	params = appendMainGPUArgs(params, launch.opts)
 
+	params = appendSplitModeArgs(params, launch.modelArch)
+
 	params = appendContextShiftArgs(params, launch.opts, launch.config.ContextShift)
 
 	// Set up library paths for GPU backend discovery
@@ -735,6 +737,88 @@ func appendMainGPUArgs(params []string, opts api.Options) []string {
 	}
 
 	return append(params, "--split-mode", "none", "--main-gpu", strconv.Itoa(*opts.MainGPU))
+}
+
+// tensorSplitUnsupportedArchs lists the architectures llama.cpp refuses to
+// shard with SPLIT_MODE_TENSOR. It mirrors llm_arch_supports_sm_tensor in
+// llama.cpp/src/llama-arch.cpp, keyed by the GGUF architecture name.
+//
+// The launcher sets LLAMA_ARG_SPLIT_MODE=tensor to turn on llama.cpp tensor
+// parallelism. That variable is inherited by every llama-server the process
+// tree spawns, including servers started for architectures that cannot use
+// tensor split, and including requests that arrive from a different ollama
+// client over the shared port. llama.cpp then aborts the load with
+// "LLAMA_SPLIT_MODE_TENSOR not implemented for architecture '...'".
+//
+// Passing --split-mode on the command line overrides the environment
+// variable, so naming the fallback mode here keeps the architectures that
+// support tensor split on it and moves the rest back to layer split.
+var tensorSplitUnsupportedArchs = map[string]bool{
+	"apertus":        true,
+	"bailingmoe3":    true,
+	"bitnet":         true,
+	"bloom":          true,
+	"clover_moe":     true,
+	"deepseek2":      true,
+	"deepseek32":     true,
+	"dots3note":      true,
+	"falcon-h1":      true,
+	"flint":          true,
+	"gemma3n":        true,
+	"glm-dsa":        true,
+	"granitehybrid":  true,
+	"grok":           true,
+	"hy_v4":          true,
+	"hy_v4_flash":    true,
+	"inkling2":       true,
+	"inkling2_loop":  true,
+	"jais":           true,
+	"jamba":          true,
+	"kimi-k3":        true,
+	"kimi-k31":       true,
+	"kimi-linear":    true,
+	"laguna":         true,
+	"limite":         true,
+	"mamba":          true,
+	"mamba2":         true,
+	"mellum":         true,
+	"minicpm3":       true,
+	"minimax-01":     true,
+	"minimax-m2":     true,
+	"minimax-m3":     true,
+	"mistral-large4": true,
+	"mistral4":       true,
+	"mpt":            true,
+	"nemotron_h":     true,
+	"nemotron_h_moe": true,
+	"olmo2":          true,
+	"olmoe":          true,
+	"plamo2":         true,
+	"qwen3tts":       true,
+	"raon1":          true,
+	"refact":         true,
+	"t5":             true,
+	"xing4_0":        true,
+	"zaya1":          true,
+}
+
+// appendSplitModeArgs selects the llama.cpp split mode for a model.
+//
+// The default is whatever llama.cpp uses (layer split), and an explicit
+// main_gpu already forces "none". Only when the launcher asked for tensor
+// split and the architecture cannot use it does this name the fallback, so
+// the command line overrides the inherited LLAMA_ARG_SPLIT_MODE.
+func appendSplitModeArgs(params []string, modelArch string) []string {
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("LLAMA_ARG_SPLIT_MODE")), "tensor") {
+		return params
+	}
+
+	if !tensorSplitUnsupportedArchs[modelArch] {
+		return params
+	}
+
+	slog.Info("architecture does not support tensor split, falling back to layer split", "arch", modelArch)
+	return append(params, "--split-mode", "layer")
 }
 
 func appendMMProjArgs(params []string, launch llamaServerLaunchConfig) []string {

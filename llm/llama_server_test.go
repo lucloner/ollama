@@ -2147,6 +2147,61 @@ func TestAppendMainGPUArgs(t *testing.T) {
 	}
 }
 
+func TestAppendSplitModeArgs(t *testing.T) {
+	tests := []struct {
+		name      string
+		env       string
+		modelArch string
+		want      []string
+	}{
+		{
+			name:      "no tensor request leaves the default split mode",
+			modelArch: "inkling2_loop",
+			want:      []string{"base"},
+		},
+		{
+			name:      "tensor request on an unsupported architecture falls back to layer",
+			env:       "tensor",
+			modelArch: "inkling2_loop",
+			want:      []string{"base", "--split-mode", "layer"},
+		},
+		{
+			name:      "tensor request on a supported architecture keeps tensor",
+			env:       "tensor",
+			modelArch: "qwen3",
+			want:      []string{"base"},
+		},
+		{
+			name:      "tensor request is matched case insensitively",
+			env:       " Tensor ",
+			modelArch: "inkling2",
+			want:      []string{"base", "--split-mode", "layer"},
+		},
+		{
+			name:      "a non tensor request never overrides the default",
+			env:       "layer",
+			modelArch: "inkling2_loop",
+			want:      []string{"base"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.env != "" {
+				t.Setenv("LLAMA_ARG_SPLIT_MODE", tt.env)
+			} else {
+				t.Setenv("LLAMA_ARG_SPLIT_MODE", "")
+				os.Unsetenv("LLAMA_ARG_SPLIT_MODE")
+			}
+
+			got := appendSplitModeArgs([]string{"base"}, tt.modelArch)
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("appendSplitModeArgs = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestAppendNumGPUArgs(t *testing.T) {
 	tests := []struct {
 		name      string
