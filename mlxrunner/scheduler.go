@@ -873,6 +873,7 @@ func (s *batchScheduler) decodePlain(ready []*batchSlot) error {
 		logits = mlx.Concatenate(rows, 0)
 	}
 	next := s.r.Sampler.Sample(slotIDs, logits.Squeeze(1))
+	next.Token = s.r.syncSampleToken(next.Token)
 	arrays := next.Arrays()
 	for _, layer := range layers {
 		if layer != nil {

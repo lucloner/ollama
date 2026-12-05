@@ -50,6 +50,23 @@ type Config struct {
 	TensorQuant    map[string]*model.TensorQuantInfo `json:"-"`
 
 	Scale float32 `json:"-"`
+
+	// TP is runtime-only state installed by the runner before weight loading.
+	TP *nn.TensorParallel `json:"-"`
+}
+
+func (cfg *Config) LocalAttentionHeads() int32 {
+	if cfg.TP == nil {
+		return cfg.NumAttentionHeads
+	}
+	return cfg.NumAttentionHeads / int32(cfg.TP.World)
+}
+
+func (cfg *Config) LocalKeyValueHeads() int32 {
+	if cfg.TP == nil {
+		return cfg.NumKeyValueHeads
+	}
+	return cfg.NumKeyValueHeads / int32(cfg.TP.World)
 }
 
 type Model struct {
@@ -168,8 +185,44 @@ func NewModel(root *model.Root) (model.Model, error) {
 	return &Model{Config: &cfg, Layers: make([]*Layer, cfg.NumHiddenLayers), tok: tok}, nil
 }
 
+// SetTensorParallel installs the runner's collective group before weights are
+// assigned. Flint uses tensor parallelism for every transformer projection.
+func (m *Model) SetTensorParallel(tp *nn.TensorParallel) error {
+	if tp == nil {
+		m.TP = nil
+		return nil
+	}
+	world := int32(tp.World)
+	for name, value := range map[string]int32{
+		"attention heads": m.NumAttentionHeads,
+		"KV heads":        m.NumKeyValueHeads,
+		"dense MLP":       m.IntermediateSize,
+		"shared expert":   m.SharedExpertIntermediateSize,
+		"routed expert":   m.MoeIntermediateSize,
+	} {
+		if value%world != 0 {
+			return fmt.Errorf("Flint %s (%d) are not divisible by TP world size %d", name, value, world)
+		}
+	}
+	if m.QuantGroupSize > 0 {
+		for name, value := range map[string]int32{
+			"hidden size":      m.HiddenSize,
+			"dense MLP":        m.IntermediateSize,
+			"shared expert":    m.SharedExpertIntermediateSize,
+			"routed expert":    m.MoeIntermediateSize,
+			"attention output": m.NumAttentionHeads * m.HeadDim,
+		} {
+			if value%(world*int32(m.QuantGroupSize)) != 0 {
+				return fmt.Errorf("Flint %s (%d) does not preserve quantization groups across TP world size %d", name, value, world)
+			}
+		}
+	}
+	m.TP = tp
+	return nil
+}
+
 func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
-	linears := model.NewLinearFactory(tensors, m.QuantGroupSize, m.QuantBits, m.QuantMode, m.TensorQuant)
+	linears := model.NewLinearFactory(tensors, m.QuantGroupSize, m.QuantBits, m.QuantMode, m.TensorQuant).WithTensorParallel(m.TP)
 	m.EmbedTokens = model.MakeEmbeddingLayer(tensors, "model.embed_tokens", m.QuantGroupSize, m.QuantBits, m.QuantMode, m.TensorQuant)
 	if m.EmbedTokens == nil {
 		return fmt.Errorf("missing Flint embedding weight")
@@ -213,13 +266,13 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 			return fmt.Errorf("layer %d: attention sinks have shape %v, want [%d]", i, sinks.Dims(), m.NumAttentionHeads)
 		}
 		a := &Attention{
-			QProj: linears.Make(prefix + ".self_attn.q_proj"),
-			KProj: linears.Make(prefix + ".self_attn.k_proj"),
-			VProj: linears.Make(prefix + ".self_attn.v_proj"),
-			OProj: linears.Make(prefix + ".self_attn.o_proj"),
+			QProj: linears.MakeColumn(prefix + ".self_attn.q_proj"),
+			KProj: linears.MakeColumn(prefix + ".self_attn.k_proj"),
+			VProj: linears.MakeColumn(prefix + ".self_attn.v_proj"),
+			OProj: linears.MakeRow(prefix + ".self_attn.o_proj"),
 			QNorm: nn.NewRMSNorm(qNorm, m.RMSNormEps),
 			KNorm: nn.NewRMSNorm(kNorm, m.RMSNormEps),
-			Sinks: sinks,
+			Sinks: m.TP.Shard(sinks, 0),
 		}
 		if a.QProj == nil || a.KProj == nil || a.VProj == nil || a.OProj == nil {
 			return fmt.Errorf("layer %d: missing attention projection", i)
@@ -259,6 +312,13 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden
 			c = caches[i]
 		}
 		h = layer.Forward(h, b, c, positions, B, L, m.Config)
+		if m.TP != nil {
+			// Windows MLX/NCCL stops progressing when all 49 transformer layers
+			// are captured in one lazy graph before the first collective runs.
+			// Evaluating each completed layer keeps the graph bounded and was
+			// verified across all 49 layers in the two-rank probe.
+			mlx.Eval(h)
+		}
 	}
 	h = m.Norm.Forward(h, 0)
 	return h, h
@@ -273,6 +333,12 @@ func (m *Model) Unembed(x *mlx.Array) *mlx.Array {
 
 func (m *Model) MaxContextLength() int           { return int(m.MaxPositionEmbeddings) }
 func (m *Model) Tokenizer() *tokenizer.Tokenizer { return m.tok }
+func (m *Model) OutputDim() int32 {
+	if m.LMHead != nil {
+		return m.LMHead.OutputDim()
+	}
+	return m.VocabSize
+}
 
 func (m *Model) NewCaches() []cache.Cache {
 	caches := make([]cache.Cache, len(m.Layers))
@@ -296,9 +362,10 @@ func (l *Layer) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, positions *
 }
 
 func (a *Attention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, positions *mlx.Array, B, L int32, layer *Layer, cfg *Config) *mlx.Array {
-	q := mlx.Reshape(a.QProj.Forward(x), B, L, cfg.NumAttentionHeads, cfg.HeadDim)
-	k := mlx.Reshape(a.KProj.Forward(x), B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
-	v := mlx.Reshape(a.VProj.Forward(x), B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
+	heads, kvHeads := cfg.LocalAttentionHeads(), cfg.LocalKeyValueHeads()
+	q := mlx.Reshape(a.QProj.Forward(x), B, L, heads, cfg.HeadDim)
+	k := mlx.Reshape(a.KProj.Forward(x), B, L, kvHeads, cfg.HeadDim)
+	v := mlx.Reshape(a.VProj.Forward(x), B, L, kvHeads, cfg.HeadDim)
 	q = mlx.Transpose(a.QNorm.Forward(q, 0), 0, 2, 1, 3)
 	k = mlx.Transpose(a.KNorm.Forward(k, 0), 0, 2, 1, 3)
 	v = mlx.Transpose(v, 0, 2, 1, 3)
@@ -317,6 +384,6 @@ func (a *Attention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, positio
 		}
 	}
 	out := nn.ScaledDotProductAttention(b, q, cfg.Scale, kv, nn.WithMask(mask), nn.WithSinks(a.Sinks))
-	out = mlx.Reshape(mlx.Transpose(out, 0, 2, 1, 3), B, L, cfg.NumAttentionHeads*cfg.HeadDim)
+	out = mlx.Reshape(mlx.Transpose(out, 0, 2, 1, 3), B, L, heads*cfg.HeadDim)
 	return a.OProj.Forward(out)
 }

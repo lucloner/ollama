@@ -2,6 +2,7 @@ package flint
 
 import (
 	"fmt"
+	"os"
 	"sync"
 
 	"github.com/ollama/ollama/mlx"
@@ -64,9 +65,9 @@ type DenseMLP struct {
 
 func loadDenseMLP(linears model.LinearFactory, prefix string) *DenseMLP {
 	m := &DenseMLP{
-		GateProj: linears.Make(prefix + ".gate_proj"),
-		UpProj:   linears.Make(prefix + ".up_proj"),
-		DownProj: linears.Make(prefix + ".down_proj"),
+		GateProj: linears.MakeColumn(prefix + ".gate_proj"),
+		UpProj:   linears.MakeColumn(prefix + ".up_proj"),
+		DownProj: linears.MakeRow(prefix + ".down_proj"),
 	}
 	if m.GateProj == nil || m.UpProj == nil || m.DownProj == nil {
 		return nil
@@ -99,6 +100,17 @@ type ExpertProjection struct {
 	GroupSize   int
 	Bits        int
 	Mode        string
+}
+
+func (p *ExpertProjection) Shard(axis int, tp *nn.TensorParallel) *ExpertProjection {
+	if p == nil || tp == nil {
+		return p
+	}
+	local := *p
+	local.Weight = tp.Shard(p.Weight, axis)
+	local.Scales = tp.Shard(p.Scales, axis)
+	local.Biases = tp.Shard(p.Biases, axis)
+	return &local
 }
 
 func loadPackedExpertProjection(tensors map[string]*mlx.Array, path string, out, in int32, cfg *Config) (*ExpertProjection, error) {
@@ -185,7 +197,11 @@ func loadSparseMoE(linears model.LinearFactory, tensors map[string]*mlx.Array, p
 		if err != nil {
 			return nil, err
 		}
-		m.Experts = &Experts{Gate: gate, Up: up, Down: down}
+		m.Experts = &Experts{
+			Gate: gate.Shard(1, cfg.TP),
+			Up:   up.Shard(1, cfg.TP),
+			Down: down.Shard(2, cfg.TP),
+		}
 		return m, nil
 	}
 	projections := map[string][]*mlx.Array{
@@ -215,9 +231,9 @@ func loadSparseMoE(linears model.LinearFactory, tensors map[string]*mlx.Array, p
 	}
 	// Keep stacked tensors in publisher layout; transposition is a view at use.
 	m.Experts = &Experts{
-		Gate: &ExpertProjection{Weight: mlx.Stack(projections["gate_proj"], 0)},
-		Up:   &ExpertProjection{Weight: mlx.Stack(projections["up_proj"], 0)},
-		Down: &ExpertProjection{Weight: mlx.Stack(projections["down_proj"], 0)},
+		Gate: (&ExpertProjection{Weight: mlx.Stack(projections["gate_proj"], 0)}).Shard(1, cfg.TP),
+		Up:   (&ExpertProjection{Weight: mlx.Stack(projections["up_proj"], 0)}).Shard(1, cfg.TP),
+		Down: (&ExpertProjection{Weight: mlx.Stack(projections["down_proj"], 0)}).Shard(2, cfg.TP),
 	}
 	return m, nil
 }
@@ -242,7 +258,16 @@ func (m *SparseMoE) forward(x, residual *mlx.Array, cfg *Config) *mlx.Array {
 	weights, indices := routing[0], routing[1]
 
 	selected := m.Experts.Forward(flat, indices, cfg)
-	shared := m.Shared.Forward(x, cfg)
+	sharedInput := x
+	if cfg.TP != nil {
+		// Routed and shared down projections each reduce independently. Make
+		// the shared branch depend on the routed reduction so MLX cannot
+		// schedule the two NCCL collectives in opposite orders on different
+		// ranks. Multiplying by zero preserves the input exactly.
+		barrier := mlx.Reshape(mlx.Sum(selected, 1, false), batch, length, cfg.HiddenSize)
+		sharedInput = mlx.Add(x, mlx.MulScalar(barrier, 0))
+	}
+	shared := m.Shared.Forward(sharedInput, cfg)
 	if residual != nil {
 		flatShared := mlx.Reshape(shared, batch*length, cfg.HiddenSize)
 		flatResidual := mlx.Reshape(residual, batch*length, cfg.HiddenSize)
@@ -279,6 +304,13 @@ func (e *Experts) Forward(x, indices *mlx.Array, cfg *Config) *mlx.Array {
 	if sorted {
 		routes := tokens * topK
 		down = mlx.Take(mlx.Reshape(down, routes, cfg.HiddenSize), inverse, 0)
+	}
+	if cfg.TP != nil {
+		down = mlx.Contiguous(down, false)
+		if os.Getenv("OLLAMA_MLX_TP_DEBUG") == "1" {
+			fmt.Fprintf(os.Stderr, "[tp-go] rank=%d expert_sum shape=%v\n", cfg.TP.Rank, down.Dims())
+		}
+		down = mlx.DistributedAllSum(down, cfg.TP.Group, mlx.DefaultStream())
 	}
 	return mlx.Reshape(down, tokens, topK, cfg.HiddenSize)
 }

@@ -207,6 +207,9 @@ func (d *dflashDraftSession) selectBlock(hidden, current *mlx.Array, n int) *dra
 			tokens, dist := r.Sampler.SampleCandidates(spec.slotID, ids, scores)
 			return tokens, dist.Probs
 		})
+		tokens = r.syncTPArray(tokens)
+		ids = r.syncTPArray(ids)
+		probs = r.syncTPArray(probs)
 		if ids != nil {
 			ids = ids.Squeeze(0)
 		}
@@ -216,6 +219,9 @@ func (d *dflashDraftSession) selectBlock(hidden, current *mlx.Array, n int) *dra
 	// rows of the block contributing to penalties.
 	dist := r.Sampler.Distribution(spec.slotID, logits, nil)
 	tokens := r.Sampler.SampleDistribution(spec.slotID, dist)
+	tokens = r.syncTPArray(tokens)
+	dist.IDs = r.syncTPArray(dist.IDs)
+	dist.Probs = r.syncTPArray(dist.Probs)
 	return &draftCandidates{
 		tokens: tokens.ExpandDims(0),
 		dist:   dist,

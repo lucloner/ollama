@@ -155,7 +155,10 @@ func lastNonEmptyLine(msg string) string {
 func (w *StatusWriter) Write(b []byte) (int, error) {
 	for _, raw := range bytes.Split(b, []byte{'\n'}) {
 		line := strings.TrimRight(string(raw), " \t\r")
-		if line == "" {
+		if line == "" || isStructuredLogLevel(line, "WARN") {
+			// Warnings are diagnostic, not process failures. In particular,
+			// structured slog lines may carry an error="mlx: ..." field while
+			// the runner continues normally with a fallback.
 			continue
 		}
 
@@ -169,6 +172,10 @@ func (w *StatusWriter) Write(b []byte) (int, error) {
 	}
 
 	return w.out.Write(b)
+}
+
+func isStructuredLogLevel(line, level string) bool {
+	return strings.Contains(line, " level="+level+" ")
 }
 
 func statusErrorLine(line string) string {

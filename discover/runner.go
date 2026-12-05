@@ -129,7 +129,11 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 		// aren't supported by a given library.  We run this phase in parallel to speed up discovery.
 		// Only devices that need verification are included in this pass
 		slog.Debug("evaluating which, if any, devices to filter out", "initial_count", len(devices))
-		ctx2ndPass, cancel := context.WithTimeout(ctx, 30*time.Second)
+		pass2Timeout := 30 * time.Second
+		if runtime.GOOS == "windows" {
+			pass2Timeout = 90 * time.Second
+		}
+		ctx2ndPass, cancel := context.WithTimeout(ctx, pass2Timeout)
 		defer cancel()
 		var wg sync.WaitGroup
 		needsDelete := make([]bool, len(devices))
@@ -156,7 +160,7 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 				defer wg.Done()
 				extraEnvs := ml.GetDevicesEnv(devices[i : i+1])
 				devices[i].AddInitValidation(extraEnvs)
-				if len(bootstrapDevicesWithMetalRetry(ctx2ndPass, ctx, 30*time.Second, devices[i].LibraryPath, extraEnvs)) == 0 {
+				if len(bootstrapDevicesWithMetalRetry(ctx2ndPass, ctx, pass2Timeout, devices[i].LibraryPath, extraEnvs)) == 0 {
 					slog.Debug("filtering device which didn't fully initialize",
 						"id", devices[i].ID,
 						"libdir", devices[i].LibraryPath[len(devices[i].LibraryPath)-1],

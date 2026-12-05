@@ -2147,6 +2147,65 @@ func TestAppendMainGPUArgs(t *testing.T) {
 	}
 }
 
+func TestAppendNumGPUArgs(t *testing.T) {
+	tests := []struct {
+		name      string
+		opts      api.Options
+		embedding bool
+		decision  bool
+		want      []string
+	}{
+		{
+			name: "unset leaves llama-server to auto-detect",
+			opts: api.DefaultOptions(),
+			want: []string{"base"},
+		},
+		{
+			name: "explicit gpu count is forwarded",
+			opts: api.Options{Runner: api.Runner{NumGPU: 33}},
+			want: []string{"base", "-ngl", "33"},
+		},
+		{
+			name: "explicit zero means cpu only",
+			opts: api.Options{Runner: api.Runner{NumGPU: 0}},
+			want: []string{"base", "-ngl", "0"},
+		},
+		{
+			name:      "embedding models are forced onto the cpu",
+			opts:      api.DefaultOptions(),
+			embedding: true,
+			want:      []string{"base", "-ngl", "0"},
+		},
+		{
+			name:     "decision models are forced onto the cpu",
+			opts:     api.DefaultOptions(),
+			decision: true,
+			want:     []string{"base", "-ngl", "0"},
+		},
+		{
+			name:      "embedding ignores an explicit gpu count",
+			opts:      api.Options{Runner: api.Runner{NumGPU: 33}},
+			embedding: true,
+			want:      []string{"base", "-ngl", "0"},
+		},
+		{
+			name:     "decision ignores an explicit gpu count",
+			opts:     api.Options{Runner: api.Runner{NumGPU: 33}},
+			decision: true,
+			want:     []string{"base", "-ngl", "0"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := appendNumGPUArgs([]string{"base"}, tt.opts, tt.embedding, tt.decision)
+			if !slices.Equal(got, tt.want) {
+				t.Fatalf("appendNumGPUArgs = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestAppendLoadModeArgs(t *testing.T) {
 	mmapOff := api.DefaultOptions()
 	mmapOff.UseMMap = testBoolPtr(false)
@@ -2640,6 +2699,7 @@ func TestAppendDraftArgs(t *testing.T) {
 		name      string
 		draftType string
 		draftPath string
+		env       map[string]string
 		opts      api.Options
 		want      []string
 	}{
@@ -2652,14 +2712,14 @@ func TestAppendDraftArgs(t *testing.T) {
 			name:      "embedded MTP draft uses configured draft depth",
 			draftType: draftTypeMTP,
 			opts:      api.Options{Runner: api.Runner{DraftNumPredict: 4}},
-			want:      []string{"base", "--spec-type", "draft-mtp", "--spec-draft-n-max", "4", "--spec-draft-backend-sampling"},
+			want:      []string{"base", "--spec-type", "draft-mtp", "--spec-draft-n-max", "4"},
 		},
 		{
 			name:      "separate MTP draft uses configured draft depth",
 			draftType: draftTypeMTP,
 			draftPath: "draft.gguf",
 			opts:      api.Options{Runner: api.Runner{DraftNumPredict: 8}},
-			want:      []string{"base", "--spec-type", "draft-mtp", "--spec-draft-n-max", "8", "--spec-draft-backend-sampling", "--spec-draft-model", "draft.gguf"},
+			want:      []string{"base", "--spec-type", "draft-mtp", "--spec-draft-n-max", "8", "--spec-draft-model", "draft.gguf"},
 		},
 		{
 			name:      "Eagle3 draft passes its type without MTP backend sampling",
@@ -2680,10 +2740,41 @@ func TestAppendDraftArgs(t *testing.T) {
 			opts:      api.Options{Runner: api.Runner{DraftNumPredict: 0}},
 			want:      []string{"base"},
 		},
+		{
+			name:      "MTP backend sampling is opt-in",
+			draftType: draftTypeMTP,
+			env:       map[string]string{"OLLAMA_SPEC_BACKEND_SAMPLING": "1"},
+			opts:      api.Options{Runner: api.Runner{DraftNumPredict: 4}},
+			want:      []string{"base", "--spec-type", "draft-mtp", "--spec-draft-n-max", "4", "--spec-draft-backend-sampling"},
+		},
+		{
+			name:      "tensor split skips MTP backend sampling even when opted in",
+			draftType: draftTypeMTP,
+			env:       map[string]string{"OLLAMA_SPEC_BACKEND_SAMPLING": "1", "LLAMA_ARG_SPLIT_MODE": "tensor"},
+			opts:      api.Options{Runner: api.Runner{DraftNumPredict: 4}},
+			want:      []string{"base", "--spec-type", "draft-mtp", "--spec-draft-n-max", "4"},
+		},
+		{
+			name:      "tensor split mode is matched case insensitively",
+			draftType: draftTypeMTP,
+			env:       map[string]string{"OLLAMA_SPEC_BACKEND_SAMPLING": "1", "LLAMA_ARG_SPLIT_MODE": " Tensor "},
+			opts:      api.Options{Runner: api.Runner{DraftNumPredict: 4}},
+			want:      []string{"base", "--spec-type", "draft-mtp", "--spec-draft-n-max", "4"},
+		},
+		{
+			name:      "explicit main GPU keeps MTP backend sampling",
+			draftType: draftTypeMTP,
+			env:       map[string]string{"OLLAMA_SPEC_BACKEND_SAMPLING": "1", "LLAMA_ARG_SPLIT_MODE": "tensor"},
+			opts:      api.Options{Runner: api.Runner{DraftNumPredict: 4, MainGPU: testIntPtr(0)}},
+			want:      []string{"base", "--spec-type", "draft-mtp", "--spec-draft-n-max", "4", "--spec-draft-backend-sampling"},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			for k, v := range tt.env {
+				t.Setenv(k, v)
+			}
 			got := appendDraftArgs([]string{"base"}, tt.draftType, tt.draftPath, tt.opts)
 			if !slices.Equal(got, tt.want) {
 				t.Fatalf("appendDraftArgs = %v, want %v", got, tt.want)

@@ -12,6 +12,7 @@ type LinearFactory struct {
 	defaultBits      int
 	defaultMode      string
 	tensorQuant      map[string]*TensorQuantInfo
+	tp               *nn.TensorParallel
 }
 
 // NewLinearFactory creates a reusable constructor for model linear layers.
@@ -30,6 +31,12 @@ func NewLinearFactory(
 	}
 }
 
+// WithTensorParallel returns a factory that shards linear weights for this rank.
+func (f LinearFactory) WithTensorParallel(tp *nn.TensorParallel) LinearFactory {
+	f.tp = tp
+	return f
+}
+
 // Make constructs a linear layer at path.
 func (f LinearFactory) Make(path string) nn.LinearLayer {
 	return MakeLinearLayer(
@@ -40,6 +47,33 @@ func (f LinearFactory) Make(path string) nn.LinearLayer {
 		f.defaultMode,
 		f.tensorQuant,
 	)
+}
+
+// MakeColumn constructs an output-column-sharded linear layer.
+func (f LinearFactory) MakeColumn(path string) nn.LinearLayer {
+	local, _, _ := nn.ShardLinear(f.Make(path), 0, f.tp)
+	if local == nil {
+		return nil
+	}
+	if f.tp == nil {
+		return local
+	}
+	return &nn.ColumnParallelLinear{LinearLayer: local}
+}
+
+// MakeRow constructs an input-row-sharded linear layer whose partial output is
+// summed across the tensor-parallel group.
+func (f LinearFactory) MakeRow(path string) nn.LinearLayer {
+	local, bias, outputDim := nn.ShardLinear(f.Make(path), 1, f.tp)
+	if local == nil {
+		return nil
+	}
+	if f.tp == nil {
+		return local
+	}
+	row := nn.NewRowParallelLinear(local, bias, f.tp.Group, outputDim)
+	row.Name = path
+	return row
 }
 
 // MakeLinearLayer constructs a linear layer from a tensor map.

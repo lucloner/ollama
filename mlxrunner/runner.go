@@ -3,11 +3,13 @@ package mlxrunner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"math"
 	"net"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/model"
 	_ "github.com/ollama/ollama/mlxrunner/model/architectures"
+	"github.com/ollama/ollama/mlxrunner/nn"
 	"github.com/ollama/ollama/mlxrunner/sample"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
@@ -114,6 +117,7 @@ type Runner struct {
 	cache            *prefixCache
 	contextLength    int
 	mlxThread        *mlxthread.Thread
+	tp               *nn.TensorParallel
 	// grammarEngine is the structured-output subsystem; nil when the grammar
 	// library or vocabulary failed to load.
 	grammarEngine *grammarEngine
@@ -123,6 +127,49 @@ type Runner struct {
 
 	// Last retention observation for new slots; accessed on the MLX worker.
 	snapshotLimitBytes int64
+}
+
+// syncSampleToken broadcasts rank 0's sampled token to every TP rank. The
+// follower still evaluates the same logits and grammar, but its independent
+// random draw can never diverge the shared KV history.
+func (r *Runner) syncSampleToken(token *mlx.Array) *mlx.Array {
+	if r.tp == nil {
+		if os.Getenv("OLLAMA_MLX_TP_DEBUG") == "1" {
+			fmt.Fprintf(os.Stderr, "[tp-go] rank=0 token_sync local=%v contribution=%v\n",
+				token.Ints(), token.Ints())
+		}
+		return token
+	}
+	contribution := token
+	if r.tp.Rank != 0 {
+		contribution = mlx.Zeros(token.DType(), token.Dims()...)
+	}
+	if os.Getenv("OLLAMA_MLX_TP_DEBUG") == "1" {
+		fmt.Fprintf(os.Stderr, "[tp-go] rank=%d token_sync local=%v contribution=%v\n",
+			r.tp.Rank, token.Ints(), contribution.Ints())
+	}
+	out := mlx.DistributedAllSum(contribution, r.tp.Group, mlx.DefaultStream())
+	mlx.Eval(out)
+	if os.Getenv("OLLAMA_MLX_TP_DEBUG") == "1" {
+		fmt.Fprintf(os.Stderr, "[tp-go] rank=%d token_sync synced=%v\n", r.tp.Rank, out.Ints())
+	}
+	return out
+}
+
+// syncTPArray broadcasts rank 0's proposal tensor without changing its dtype.
+// Draft sampling can otherwise diverge across ranks and desynchronize the
+// target cache even when the final sampled token is synchronized later.
+func (r *Runner) syncTPArray(a *mlx.Array) *mlx.Array {
+	if r.tp == nil || a == nil {
+		return a
+	}
+	contribution := a
+	if r.tp.Rank != 0 {
+		contribution = mlx.Zeros(a.DType(), a.Dims()...)
+	}
+	out := mlx.DistributedAllSum(contribution, r.tp.Group, mlx.DefaultStream())
+	mlx.Eval(out)
+	return out
 }
 
 func (r *Runner) Load(modelName string) error {
@@ -152,6 +199,16 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 			err = e
 			return nil
 		}
+		if r.tp != nil {
+			parallelModel, ok := m.(model.TensorParallelModel)
+			if !ok {
+				err = fmt.Errorf("model %T does not support tensor parallel", m)
+				return nil
+			}
+			if err = parallelModel.SetTensorParallel(r.tp); err != nil {
+				return nil
+			}
+		}
 
 		var skippedTensors []string
 		if s, ok := m.(model.SkippedTensorsModel); ok {
@@ -178,18 +235,22 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		}
 
 		var draftModel model.DraftModel
-		draft, e := model.NewDraft(root, m)
+		var draft model.DraftModel
+		draft, e = model.NewDraft(root, m)
 		if e != nil {
 			err = e
 			return nil
 		}
 		if draft != nil {
+			// External drafts run mirrored on each TP rank. Their proposal
+			// tensors are synchronized after sampling in selectBlock.
 			if err = draft.LoadWeights(tensors); err != nil {
 				return nil
 			}
 			draftModel = draft
-		} else if sd, ok := m.(model.SelfDraft); ok {
-			// Inline draft head: already loaded with the target; nil if none shipped.
+		} else if sd, ok := m.(model.SelfDraft); ok && r.tp == nil {
+			// Inline MTP heads share the target's sharded projections. Keep them
+			// single-process until their proposal sampling is rank-synchronized.
 			draftModel = sd.SelfDraft()
 		}
 
@@ -226,11 +287,22 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		r.cache = newPrefixCache(slices.Concat(caches, draftCaches))
 		r.Sampler = sample.New(r.contextLength)
 		r.spec = newSpeculation(r, pipelineSlot, draftModel, caches, draftCaches)
-		var capacity int
-		if r.parallel <= 0 && mlx.MetalIsAvailable() {
-			capacity = parallelContextLength(r.contextLength, r.parallelContext)
+		var width int
+		var fullContextBytes int64
+		if r.tp != nil {
+			// A synthetic TP forward would execute real collectives and cache
+			// writes. The output head already exposes the only shape needed by
+			// the grammar engine; skip the eager memory projection for TP.
+			if sized, ok := m.(interface{ OutputDim() int32 }); ok {
+				width = int(sized.OutputDim())
+			}
+		} else {
+			var capacity int
+			if r.parallel <= 0 && mlx.MetalIsAvailable() {
+				capacity = parallelContextLength(r.contextLength, r.parallelContext)
+			}
+			width, fullContextBytes = modelShapes(m, draftModel, capacity)
 		}
-		width, fullContextBytes := modelShapes(m, draftModel, capacity)
 		r.fullContextBytes = fullContextBytes
 		r.grammarEngine = newGrammarEngine(width, r.Tokenizer)
 
@@ -334,7 +406,10 @@ func configureWiredMemory() {
 	active := mlx.ActiveMemory()
 	maxRecommended, err := mlx.MaxRecommendedWorkingSetSize()
 	if err != nil {
-		slog.Warn("Unable to query MLX recommended working set; using pageable memory", "error", err)
+		// Keep this warning free of a raw MLX error string: the runner status
+		// scanner deliberately captures "mlx:" fragments, while this condition
+		// is an expected CUDA device-info limitation and remains non-fatal.
+		slog.Warn("MLX device info has no recommended working set; using pageable memory")
 		return
 	}
 

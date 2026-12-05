@@ -9,6 +9,7 @@ import (
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlxrunner/batch"
 	"github.com/ollama/ollama/mlxrunner/cache"
+	"github.com/ollama/ollama/mlxrunner/nn"
 	"github.com/ollama/ollama/mlxrunner/tokenizer"
 )
 
@@ -132,6 +133,12 @@ func SupportsArchitecture(arch string) bool {
 	defer mu.Unlock()
 	_, ok := registry[arch]
 	return ok
+}
+
+// TensorParallelModel is implemented by models that can shard their weights
+// across an MLX distributed group before LoadWeights is called.
+type TensorParallelModel interface {
+	SetTensorParallel(*nn.TensorParallel) error
 }
 
 // SupportsDraftArchitecture reports whether a draft model constructor is registered.

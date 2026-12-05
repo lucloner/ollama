@@ -1,0 +1,294 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index fbac41fdb..6c2080811 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -181,7 +181,11 @@ static bool ggml_cuda_fusion_disabled() {
+ }
+ 
+ static bool ggml_cuda_p2p_enabled() {
+-    static const bool enabled = ggml_cuda_env_set("GGML_CUDA_P2P");
++    // TITAN-RTX build: NVLink P2P is enabled by default; set GGML_CUDA_P2P=0 to disable.
++    static const bool enabled = [] {
++        const char * env = getenv("GGML_CUDA_P2P");
++        return env == nullptr || env[0] != '0';
++    }();
+     return enabled;
+ }
+ 
+@@ -259,9 +263,209 @@ static int ggml_cuda_parse_id(const char * devName) {
+ }
+ #endif // defined(GGML_USE_HIP)
+ 
++// ----------------------------------------------------------------------------
++// NVLink traffic statistics (patch): samples NVML NVLink TX/RX cumulative
++// counters at process start and prints the delta (this process's NVLink
++// traffic) when the process exits. Enabled by default; set
++// GGML_CUDA_NVLINK_STATS=0 to disable.
++//
++// Counter field IDs (cumulative, KiB):
++//   138 NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX
++//   139 NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX
++//   140 NVML_FI_DEV_NVLINK_THROUGHPUT_RAW_TX  (data + protocol overhead)
++//   141 NVML_FI_DEV_NVLINK_THROUGHPUT_RAW_RX
++// ----------------------------------------------------------------------------
++
++#if defined(_WIN32)
++#define NOMINMAX
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#endif
++
++struct ggml_cuda_nvlink_field_value {
++    unsigned int fieldId;      // input: field to retrieve
++    unsigned int scopeId;      // input/output
++    long long timestamp;       // output
++    long long latencyUsec;     // output
++    int valueType;             // output (nvmlValueType_t)
++    int nvmlReturn;            // output (nvmlReturn_t, 0 = NVML_SUCCESS)
++    union {
++        double dVal;
++        unsigned long long ullVal; // cumulative counters come back as ULL
++    } value;
++};                             // ABI-compatible with nvmlFieldValue_t (40 bytes)
++
++struct ggml_cuda_nvlink_stats {
++    static constexpr int MAX_DEVICES = GGML_CUDA_MAX_DEVICES;
++
++    bool valid   = false;  // statistics active (NVML counters, or software fallback)
++    bool soft    = false;  // software fallback: count cudaMemcpyPeerAsync bytes (NVML unsupported on this driver/GPU)
++    int  n_devs  = 0;
++    void * handles[MAX_DEVICES] = {};
++    long long baseline[MAX_DEVICES][4] = {};  // TX, RX, RAW_TX, RAW_RX (KiB)
++
++    typedef int (* nvml_init_fn)();
++    typedef int (* nvml_shutdown_fn)();
++    typedef int (* nvml_get_handle_fn)(unsigned int, void **);
++    typedef int (* nvml_get_fields_fn)(void *, unsigned int, ggml_cuda_nvlink_field_value *);
++
++    nvml_init_fn         f_init   = nullptr;
++    nvml_shutdown_fn     f_shut   = nullptr;
++    nvml_get_handle_fn   f_handle = nullptr;
++    nvml_get_fields_fn   f_fields = nullptr;
++
++    static bool read_counters(const ggml_cuda_nvlink_stats & s, long long out[][4]) {
++        for (int i = 0; i < s.n_devs; ++i) {
++            ggml_cuda_nvlink_field_value fv[4] = {};
++            const unsigned int ids[4] = { 138, 139, 140, 141 };
++            for (int k = 0; k < 4; ++k) {
++                fv[k].fieldId = ids[k];
++            }
++            if (s.f_fields(s.handles[i], 4, fv) != 0) {
++                return false;
++            }
++            for (int k = 0; k < 4; ++k) {
++                if (fv[k].nvmlReturn != 0) {
++                    return false;
++                }
++                out[i][k] = (long long) fv[k].value.ullVal;
++            }
++        }
++        return true;
++    }
++
++    void init(int device_count) {
++        const char * env = getenv("GGML_CUDA_NVLINK_STATS");
++        if (env && env[0] == '0') {
++            GGML_LOG_INFO("ggml_cuda_nvlink_stats: disabled via GGML_CUDA_NVLINK_STATS=0\n");
++            return;
++        }
++#if defined(_WIN32)
++        HMODULE lib = LoadLibraryA("nvml.dll");
++#else
++        void * lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
++#endif
++        if (!lib) {
++            GGML_LOG_INFO("ggml_cuda_nvlink_stats: NVML library not found, NVLink statistics disabled\n");
++            return;
++        }
++#if defined(_WIN32)
++        f_init   = (nvml_init_fn)       GetProcAddress(lib, "nvmlInit_v2");
++        f_shut   = (nvml_shutdown_fn)   GetProcAddress(lib, "nvmlShutdown");
++        f_handle = (nvml_get_handle_fn) GetProcAddress(lib, "nvmlDeviceGetHandleByIndex_v2");
++        f_fields = (nvml_get_fields_fn) GetProcAddress(lib, "nvmlDeviceGetFieldValues");
++#else
++        f_init   = (nvml_init_fn)       dlsym(lib, "nvmlInit_v2");
++        f_shut   = (nvml_shutdown_fn)   dlsym(lib, "nvmlShutdown");
++        f_handle = (nvml_get_handle_fn) dlsym(lib, "nvmlDeviceGetHandleByIndex_v2");
++        f_fields = (nvml_get_fields_fn) dlsym(lib, "nvmlDeviceGetFieldValues");
++#endif
++        if (!f_init || !f_shut || !f_handle || !f_fields) {
++            GGML_LOG_INFO("ggml_cuda_nvlink_stats: NVML symbols missing, NVLink statistics disabled\n");
++            return;
++        }
++        if (f_init() != 0) {
++            GGML_LOG_INFO("ggml_cuda_nvlink_stats: nvmlInit failed, NVLink statistics disabled\n");
++            return;
++        }
++        n_devs = device_count;
++        if (n_devs > MAX_DEVICES) {
++            n_devs = MAX_DEVICES;
++        }
++        for (int i = 0; i < n_devs; ++i) {
++            if (f_handle((unsigned int) i, &handles[i]) != 0) {
++                GGML_LOG_INFO("ggml_cuda_nvlink_stats: failed to get NVML handle for GPU %d, statistics disabled\n", i);
++                return;
++            }
++        }
++        if (!read_counters(*this, baseline)) {
++            // NVML throughput counters are unsupported (e.g. Turing NVLink on driver 610+):
++            // fall back to software counting of cudaMemcpyPeerAsync bytes at the application level.
++            soft   = true;
++            valid  = true;
++            GGML_LOG_INFO("ggml_cuda_nvlink_stats: NVML NVLink throughput counters not supported by this driver/GPU, "
++                "falling back to software counting of peer-copy bytes (printed at exit)\n");
++            return;
++        }
++        valid = true;
++        GGML_LOG_INFO("ggml_cuda_nvlink_stats: NVLink traffic statistics enabled (baseline sampled, printed at exit)\n");
++    }
++};
++
++static ggml_cuda_nvlink_stats ggml_cuda_nvlink;
++
++// software fallback counters (used when NVML throughput counters are unsupported)
++static std::atomic<long long> g_p2p_copy_bytes {0};
++static std::atomic<long long> g_p2p_copy_ops   {0};
++
++static inline void ggml_cuda_nvlink_note_peer_copy(size_t nbytes) {
++    const ggml_cuda_nvlink_stats & s = ggml_cuda_nvlink;
++    if (!s.valid || !s.soft) {
++        return;
++    }
++    g_p2p_copy_bytes.fetch_add((long long) nbytes, std::memory_order_relaxed);
++    g_p2p_copy_ops.fetch_add(1, std::memory_order_relaxed);
++}
++
++static void ggml_cuda_nvlink_print_at_exit() {
++    const ggml_cuda_nvlink_stats & s = ggml_cuda_nvlink;
++    if (!s.valid) {
++        return;
++    }
++    // build the full report, then emit it on both the ggml log channel and
++    // stderr directly: at exit the common_log worker thread may already be
++    // gone, and stderr is unbuffered so the report survives either way.
++    std::string rep;
++    char line[512];
++    if (s.soft) {
++        const long long bytes = g_p2p_copy_bytes.load(std::memory_order_relaxed);
++        const long long ops   = g_p2p_copy_ops.load(std::memory_order_relaxed);
++        snprintf(line, sizeof(line), "ggml_cuda_nvlink_stats: peer-to-peer copies of this process (application-level, these transfers ride the NVLink fabric): %lld copies, %.2f MiB\n",
++            ops, bytes / 1048576.0);
++        rep = line;
++    } else {
++        long long now[ggml_cuda_nvlink_stats::MAX_DEVICES][4] = {};
++        if (!ggml_cuda_nvlink_stats::read_counters(s, now)) {
++            rep = "ggml_cuda_nvlink_stats: failed to read final NVLink counters\n";
++        } else {
++            static const char * names[4] = { "TX", "RX", "TX(raw)", "RX(raw)" };
++            long long total[4] = {};
++            rep = "ggml_cuda_nvlink_stats: NVLink traffic of this process (MiB, cumulative delta):\n";
++            for (int i = 0; i < s.n_devs; ++i) {
++                snprintf(line, sizeof(line), "ggml_cuda_nvlink_stats:   GPU%d:", i);
++                rep += line;
++                for (int k = 0; k < 4; ++k) {
++                    const long long delta_kib = now[i][k] - s.baseline[i][k];
++                    total[k] += delta_kib;
++                    snprintf(line, sizeof(line), "  %s %.2f", names[k], delta_kib / 1024.0);
++                    rep += line;
++                }
++                rep += "\n";
++            }
++            snprintf(line, sizeof(line), "ggml_cuda_nvlink_stats:   total: TX %.2f MiB, RX %.2f MiB, TX(raw) %.2f MiB, RX(raw) %.2f MiB\n",
++                total[0] / 1024.0, total[1] / 1024.0, total[2] / 1024.0, total[3] / 1024.0);
++            rep += line;
++        }
++    }
++    GGML_LOG_INFO("%s", rep.c_str());
++    fprintf(stderr, "%s", rep.c_str());
++    fflush(stderr);
++    if (!s.soft && s.f_shut) {
++        s.f_shut();
++    }
++}
++
+ static ggml_cuda_device_info ggml_cuda_init() {
+     ggml_cuda_device_info info = {};
+ 
++    // CUDA_DEVICE_MAX_CONNECTIONS is intentionally NOT set here. The default of
++    // 8 creates false dependencies between the independent streams used by
++    // tensor-parallel execution (pp +20% / tg +15% when set to 16 on 2x NVLink),
++    // but the value belongs to the launcher, not to the library: the start
++    // script exports CUDA_DEVICE_MAX_CONNECTIONS=16 for the whole process tree.
++
+     cudaError_t err = cudaGetDeviceCount(&info.physical_device_count);
+     if (err != cudaSuccess) {
+         GGML_LOG_ERROR("%s: failed to initialize " GGML_CUDA_NAME ": %s\n", __func__, cudaGetErrorString(err));
+@@ -511,12 +715,23 @@ static ggml_cuda_device_info ggml_cuda_init() {
+                 int can_access_peer;
+                 CUDA_CHECK(cudaDeviceCanAccessPeer(&can_access_peer, id, id_other));
+                 if (can_access_peer) {
+-                    CUDA_CHECK(cudaDeviceEnablePeerAccess(id_other, 0));
++                    cudaError_t err = cudaDeviceEnablePeerAccess(id_other, 0);
++                    if (err == cudaSuccess) {
++                        GGML_LOG_INFO("ggml_cuda_init: enabled peer access GPU %d <-> GPU %d (NVLink)\n", id, id_other);
++                    } else if (err == cudaErrorPeerAccessAlreadyEnabled) {
++                        GGML_LOG_INFO("ggml_cuda_init: peer access GPU %d <-> GPU %d already enabled\n", id, id_other);
++                    } else {
++                        GGML_LOG_INFO("ggml_cuda_init: failed to enable peer access GPU %d <-> GPU %d: %s\n", id, id_other, cudaGetErrorString(err));
++                    }
+                 }
+             }
+         }
+     }
+ 
++    // NVLink traffic statistics: sample baseline now, print delta at process exit.
++    ggml_cuda_nvlink.init(info.physical_device_count);
++    atexit(ggml_cuda_nvlink_print_at_exit);
++
+     return info;
+ }
+ 
+@@ -743,7 +958,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
+             // the memory allocation handle is no longer needed after mapping
+             CU_CHECK(cuMemRelease(handle));
+ 
+-            // VMM Bug fix for P2P access if GGML_CUDA_P2P is set, or if NCCL build
++            // VMM Bug fix for P2P access if GGML_CUDA_P2P is set (enabled by default), or if NCCL build
+             bool use_peer_access = ggml_cuda_p2p_enabled();
+ #if defined(GGML_USE_NCCL)
+             use_peer_access = true;
+@@ -1182,6 +1397,7 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
+             return false;
+ #else
+             CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(src), cudaStreamPerThread));
++            ggml_cuda_nvlink_note_peer_copy(ggml_nbytes(src));
+ #endif
+         }
+         CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+@@ -3062,6 +3278,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
+             return false;
+ #else
+             CUDA_CHECK(cudaMemcpyPeerAsync(dst->data, dst_physical, src->data, src_physical, ggml_nbytes(dst), cuda_ctx_src->stream()));
++            ggml_cuda_nvlink_note_peer_copy(ggml_nbytes(dst));
+ #endif // GGML_CUDA_NO_PEER_COPY
+         }
+ 
+diff --git a/tools/server/server.cpp b/tools/server/server.cpp
+index de5bea8b4..63de303a6 100644
+--- a/tools/server/server.cpp
++++ b/tools/server/server.cpp
+@@ -352,7 +352,11 @@ static void server_install_signal_handlers() {
+     sigaction(SIGTERM, &sigint_action, NULL);
+ #elif defined (_WIN32)
+     auto console_ctrl_handler = +[](DWORD ctrl_type) -> BOOL {
+-        return (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT) ? (signal_handler(SIGINT), true) : false;
++        // CTRL_CLOSE_EVENT fires when the console window is closed. Without it
++        // the server keeps running as an orphan, holding on to the GPU memory
++        // and the port until the process is killed by hand.
++        return (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT)
++               ? (signal_handler(SIGINT), true) : false;
+     };
+     SetConsoleCtrlHandler(reinterpret_cast<PHANDLER_ROUTINE>(console_ctrl_handler), true);
+ #endif

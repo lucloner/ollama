@@ -48,10 +48,39 @@ type Client struct {
 	status              *llm.StatusWriter
 	mu                  sync.Mutex
 	cmd                 *exec.Cmd
+	tpCmds              []*exec.Cmd
+	tpPorts             []int
+	tpDone              []chan struct{}
+	tpSupported         bool
 	closed              bool
 }
 
 var ErrRuntimeUnavailable = errors.New("MLX runtime is not available")
+
+func supportsMLXTensorParallel(configData []byte) bool {
+	var cfg struct {
+		Architectures []string `json:"architectures"`
+		NumExperts    int32    `json:"num_experts"`
+		TextConfig    struct {
+			NumExperts int32 `json:"num_experts"`
+		} `json:"text_config"`
+	}
+	if json.Unmarshal(configData, &cfg) != nil {
+		return false
+	}
+	for _, arch := range cfg.Architectures {
+		switch arch {
+		case "FlintForCausalLM":
+			return true
+		case "Qwen3_5ForCausalLM", "Qwen3_5ForConditionalGeneration",
+			"Qwen3NextForCausalLM", "Qwen3NextForConditionalGeneration":
+			// Dense Qwen3.5/3.6/3.8 checkpoints use the TP implementation
+			// in mlxrunner/model/qwen3_5. MoE remains single-process.
+			return cfg.NumExperts == 0 && cfg.TextConfig.NumExperts == 0
+		}
+	}
+	return false
+}
 
 // NewClient prepares a new MLX runner client for LLM models.
 // The subprocess is not started until Load() is called.
@@ -71,6 +100,9 @@ func NewClient(modelName string, softContextLength int, numCtxAuto bool) (*Clien
 	modelManifest, err := manifest.ParseNamedManifest(model.ParseName(modelName))
 	if err != nil {
 		return nil, err
+	}
+	if configData, err := modelManifest.ReadConfig("config.json"); err == nil {
+		c.tpSupported = supportsMLXTensorParallel(configData)
 	}
 	var tensorBytes int64
 	for _, layer := range modelManifest.TensorLayers() {
@@ -110,8 +142,19 @@ func (c *Client) WaitUntilRunning(ctx context.Context) error {
 			}
 			return errors.New("timeout waiting for mlx runner to start")
 		case <-ticker.C:
-			if err := c.Ping(ctx); err == nil {
-				slog.Info("mlx runner is ready", "port", c.port)
+			ports := c.tpPorts
+			if len(ports) == 0 {
+				ports = []int{c.port}
+			}
+			ready := true
+			for _, port := range ports {
+				if err := c.pingPort(ctx, port); err != nil {
+					ready = false
+					break
+				}
+			}
+			if ready {
+				slog.Info("mlx runner is ready", "port", c.port, "tp_size", len(ports))
 				return nil
 			}
 		}
@@ -150,12 +193,25 @@ func (c *Client) Close() error {
 	defer c.mu.Unlock()
 
 	c.closed = true
-	if c.cmd != nil && c.cmd.Process != nil {
-		slog.Info("stopping mlx runner subprocess", "pid", c.cmd.Process.Pid)
-		c.cmd.Process.Kill()
-		<-c.done
-		c.cmd = nil
+	cmds := append([]*exec.Cmd(nil), c.tpCmds...)
+	if len(cmds) == 0 && c.cmd != nil {
+		cmds = append(cmds, c.cmd)
 	}
+	for _, cmd := range cmds {
+		if cmd != nil && cmd.Process != nil {
+			slog.Info("stopping mlx runner subprocess", "pid", cmd.Process.Pid)
+			_ = cmd.Process.Kill()
+		}
+	}
+	if len(c.tpDone) > 0 {
+		for _, done := range c.tpDone {
+			<-done
+		}
+	} else if c.cmd != nil && c.cmd.Process != nil {
+		<-c.done
+	}
+	c.cmd = nil
+	c.tpCmds = nil
 	return nil
 }
 
@@ -246,7 +302,14 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 		return err
 	}
 
-	httpURL := fmt.Sprintf("http://127.0.0.1:%d/completion", c.port)
+	if len(c.tpPorts) > 1 {
+		return c.completionTensorParallel(ctx, body, fn)
+	}
+	return c.completionSingle(ctx, c.port, body, fn)
+}
+
+func (c *Client) completionSingle(ctx context.Context, port int, body []byte, fn func(llm.CompletionResponse)) error {
+	httpURL := fmt.Sprintf("http://127.0.0.1:%d/completion", port)
 	httpReq, err := http.NewRequestWithContext(ctx, "POST", httpURL, strings.NewReader(string(body)))
 	if err != nil {
 		return err
@@ -304,6 +367,60 @@ func (c *Client) Completion(ctx context.Context, req llm.CompletionRequest, fn f
 		return err
 	}
 	return nil
+}
+
+func (c *Client) completionTensorParallel(ctx context.Context, body []byte, fn func(llm.CompletionResponse)) error {
+	requestCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	followerDone := make(chan error, 1)
+	go func() {
+		httpURL := fmt.Sprintf("http://127.0.0.1:%d/completion", c.tpPorts[1])
+		req, err := http.NewRequestWithContext(requestCtx, "POST", httpURL, strings.NewReader(string(body)))
+		if err != nil {
+			cancel()
+			followerDone <- err
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := c.client.Do(req)
+		if err != nil {
+			cancel()
+			followerDone <- err
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			respBody, _ := io.ReadAll(resp.Body)
+			cancel()
+			followerDone <- api.StatusError{StatusCode: resp.StatusCode, ErrorMessage: strings.TrimSpace(string(respBody))}
+			return
+		}
+		scanner := bufio.NewScanner(resp.Body)
+		for scanner.Scan() {
+			var raw CompletionResponse
+			if err := json.Unmarshal(scanner.Bytes(), &raw); err != nil {
+				continue
+			}
+			if raw.Error != nil {
+				cancel()
+				followerDone <- *raw.Error
+				return
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			cancel()
+			followerDone <- err
+			return
+		}
+		followerDone <- nil
+	}()
+
+	leaderErr := c.completionSingle(requestCtx, c.tpPorts[0], body, fn)
+	followerErr := <-followerDone
+	if leaderErr != nil {
+		return leaderErr
+	}
+	return followerErr
 }
 
 func (c *Client) Chat(ctx context.Context, req llm.ChatRequest, fn func(llm.ChatResponse)) error {
@@ -432,14 +549,30 @@ func (c *Client) HasExited() bool {
 
 // Load checks whether the model fits in GPU memory and starts the subprocess.
 func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error) {
+	tpSize := 1
+	if c.tpSupported && len(gpus) > 1 && mlx.CUDAIsAvailable() && mlx.DistributedIsAvailable("nccl") {
+		if configured, err := strconv.Atoi(os.Getenv("OLLAMA_MLX_TENSOR_PARALLEL")); err == nil && configured > 1 {
+			tpSize = min(configured, len(gpus))
+		}
+	}
 	if len(gpus) > 0 {
 		modelSize := c.memory.Load()
-		// We currently only use the first GPU with MLX
 		available := gpus[0].FreeMemory
+		overhead := gpus[0].MinimumMemory() + envconfig.GpuOverhead()
+		if tpSize > 1 {
+			modelSize = (modelSize + uint64(tpSize) - 1) / uint64(tpSize)
+			for _, gpu := range gpus[1:tpSize] {
+				if gpu.FreeMemory < available {
+					available = gpu.FreeMemory
+				}
+				if candidate := gpu.MinimumMemory() + envconfig.GpuOverhead(); candidate > overhead {
+					overhead = candidate
+				}
+			}
+		}
 		if requireFull && gpus[0].Integrated && systemInfo.FreeMemory > 0 && systemInfo.FreeMemory < available {
 			available = systemInfo.FreeMemory
 		}
-		overhead := gpus[0].MinimumMemory() + envconfig.GpuOverhead()
 		if available > overhead {
 			available -= overhead
 		} else {
@@ -454,18 +587,24 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 		}
 	}
 
-	// Find a free port
-	port := 0
-	if a, err := net.ResolveTCPAddr("tcp", "localhost:0"); err == nil {
-		if l, err := net.ListenTCP("tcp", a); err == nil {
-			port = l.Addr().(*net.TCPAddr).Port
-			l.Close()
+	allocPort := func() int {
+		if a, err := net.ResolveTCPAddr("tcp", "localhost:0"); err == nil {
+			if l, err := net.ListenTCP("tcp", a); err == nil {
+				port := l.Addr().(*net.TCPAddr).Port
+				_ = l.Close()
+				return port
+			}
 		}
+		return rand.Intn(65535-49152) + 49152
 	}
-	if port == 0 {
-		port = rand.Intn(65535-49152) + 49152
+	ports := make([]int, tpSize)
+	for i := range ports {
+		ports[i] = allocPort()
 	}
-	c.port = port
+	c.port = ports[0]
+	if tpSize > 1 {
+		c.tpPorts = ports
+	}
 
 	// Get the current executable path
 	exe, err := os.Executable()
@@ -477,7 +616,7 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	}
 
 	// Spawn subprocess: ollama runner --model <name> --port <port>
-	cmd := exec.Command(exe, "runner", "--model", c.modelName, "--port", strconv.Itoa(port), "--ctx-size", strconv.Itoa(c.parallelContextHint()))
+	cmd := exec.Command(exe, "runner", "--model", c.modelName, "--port", strconv.Itoa(ports[0]), "--ctx-size", strconv.Itoa(c.parallelContextHint()))
 	cmd.Env = os.Environ()
 	loadedLibraryPath, err := mlx.LoadedLibraryPath()
 	if err != nil {
@@ -533,11 +672,51 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 		slog.Debug("mlx subprocess CUDA headers", "CUDA_PATH", cudaPath)
 	}
 
+	cmds := []*exec.Cmd{cmd}
+	if tpSize > 1 {
+		ncclPort := allocPort()
+		for rank := 1; rank < tpSize; rank++ {
+			follower := exec.Command(exe, "runner", "--model", c.modelName, "--port", strconv.Itoa(ports[rank]), "--ctx-size", strconv.Itoa(c.parallelContextHint()))
+			follower.Env = append([]string(nil), cmd.Env...)
+			cmds = append(cmds, follower)
+		}
+		for rank, runnerCmd := range cmds {
+			setEnv(runnerCmd, "MLX_RANK", strconv.Itoa(rank))
+			setEnv(runnerCmd, "MLX_WORLD_SIZE", strconv.Itoa(tpSize))
+			visible := strings.Split(os.Getenv("CUDA_VISIBLE_DEVICES"), ",")
+			device := strconv.Itoa(rank)
+			if os.Getenv("CUDA_VISIBLE_DEVICES") != "" && rank < len(visible) {
+				device = strings.TrimSpace(visible[rank])
+			}
+			setEnv(runnerCmd, "CUDA_VISIBLE_DEVICES", device)
+			setEnv(runnerCmd, "MLX_DEVICE_INDEX", "0")
+			// Windows NCCL collectives can stop progressing after a CUDA graph
+			// containing them is captured and replayed. Keep TP runners on the
+			// direct launch path; single-GPU runners keep the graph default.
+			if _, ok := os.LookupEnv("MLX_USE_CUDA_GRAPHS"); !ok {
+				setEnv(runnerCmd, "MLX_USE_CUDA_GRAPHS", "0")
+			}
+			// Keep MLX's default shared PTX cache here; per-rank empty caches
+			// force duplicate multi-minute JIT compilations on first use.
+			setEnv(runnerCmd, "NCCL_HOST_IP", "127.0.0.1")
+			setEnv(runnerCmd, "NCCL_PORT", strconv.Itoa(ncclPort))
+			setEnv(runnerCmd, "NCCL_P2P_DISABLE", "1")
+			setEnv(runnerCmd, "NCCL_SHM_DISABLE", "1")
+			setEnv(runnerCmd, "NCCL_CUMEM_HOST_ENABLE", "0")
+			setEnv(runnerCmd, "NCCL_ALGO", "Ring")
+			if _, ok := os.LookupEnv("NCCL_DEBUG"); !ok {
+				setEnv(runnerCmd, "NCCL_DEBUG", "WARN")
+			}
+		}
+	}
+
 	status := llm.NewStatusWriter(os.Stderr)
 	// os/exec serializes Write calls when shared, which keeps the status writer
 	// from seeing concurrent stdout/stderr fragments.
-	cmd.Stdout = status
-	cmd.Stderr = status
+	for _, runnerCmd := range cmds {
+		runnerCmd.Stdout = status
+		runnerCmd.Stderr = status
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -546,22 +725,44 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 	}
 
 	c.status = status
-	slog.Info("starting mlx runner subprocess", "model", c.modelName, "port", c.port)
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("failed to start mlx runner: %w", err)
+	slog.Info("starting mlx runner subprocess", "model", c.modelName, "port", c.port, "tp_size", tpSize)
+	started := make([]*exec.Cmd, 0, len(cmds))
+	cleanupStarted := func() {
+		for _, runnerCmd := range started {
+			if runnerCmd.Process != nil {
+				_ = runnerCmd.Process.Kill()
+			}
+			_ = runnerCmd.Wait()
+		}
 	}
-	if err := llm.AddRunnerToJob(cmd.Process.Pid); err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return nil, fmt.Errorf("assign mlx runner to runner job: %w", err)
+	for _, runnerCmd := range cmds {
+		if err := runnerCmd.Start(); err != nil {
+			cleanupStarted()
+			return nil, fmt.Errorf("failed to start mlx runner: %w", err)
+		}
+		started = append(started, runnerCmd)
+		if err := llm.AddRunnerToJob(runnerCmd.Process.Pid); err != nil {
+			cleanupStarted()
+			return nil, fmt.Errorf("assign mlx runner to runner job: %w", err)
+		}
 	}
-	c.cmd = cmd
-
-	// Reap subprocess when it exits
-	go func() {
-		c.doneErr = cmd.Wait()
-		close(c.done)
-	}()
+	c.cmd = cmds[0]
+	c.tpCmds = cmds
+	c.tpDone = make([]chan struct{}, len(cmds))
+	for rank, runnerCmd := range cmds {
+		done := make(chan struct{})
+		c.tpDone[rank] = done
+		go func(rank int, runnerCmd *exec.Cmd, done chan struct{}) {
+			err := runnerCmd.Wait()
+			if rank == 0 {
+				c.doneErr = err
+				close(c.done)
+			} else if err != nil {
+				slog.Debug("mlx tensor-parallel follower exited", "rank", rank, "error", err)
+			}
+			close(done)
+		}(rank, runnerCmd, done)
+	}
 
 	return nil, nil
 }
@@ -604,7 +805,11 @@ func (c *Client) EmbeddingDimensions() []int {
 
 // Ping implements llm.LlamaServer.
 func (c *Client) Ping(ctx context.Context) error {
-	reqURL := fmt.Sprintf("http://127.0.0.1:%d/v1/status", c.port)
+	return c.pingPort(ctx, c.port)
+}
+
+func (c *Client) pingPort(ctx context.Context, port int) error {
+	reqURL := fmt.Sprintf("http://127.0.0.1:%d/v1/status", port)
 	req, err := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
 	if err != nil {
 		return err

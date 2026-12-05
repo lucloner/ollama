@@ -15,6 +15,27 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
+func TestSupportsMLXTensorParallel(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  string
+		want bool
+	}{
+		{name: "flint", cfg: `{"architectures":["FlintForCausalLM"]}`, want: true},
+		{name: "dense qwen35", cfg: `{"architectures":["Qwen3_5ForConditionalGeneration"],"text_config":{"num_experts":0}}`, want: true},
+		{name: "dense qwen38", cfg: `{"architectures":["Qwen3_5ForCausalLM"]}`, want: true},
+		{name: "qwen moe", cfg: `{"architectures":["Qwen3_5MoeForConditionalGeneration"],"text_config":{"num_experts":64}}`, want: false},
+		{name: "unsupported", cfg: `{"architectures":["LlamaForCausalLM"]}`, want: false},
+		{name: "invalid", cfg: `{`, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := supportsMLXTensorParallel([]byte(tc.cfg)); got != tc.want {
+				t.Fatalf("supportsMLXTensorParallel() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRequestGrammar(t *testing.T) {
 	schema := `{"type":"object","properties":{"answer":{"type":"string"}}}`
 	tag := `{"type":"structural_tag","format":{"type":"json_schema","json_schema":` + schema + `}}`

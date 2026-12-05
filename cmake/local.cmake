@@ -628,7 +628,10 @@ function(ollama_add_mlx_build name)
             FETCHCONTENT_SOURCE_DIR_CUDNN
             FETCHCONTENT_SOURCE_DIR_DLFCN-WIN32
             FETCHCONTENT_FULLY_DISCONNECTED
-            MLX_USE_CCACHE)
+            MLX_USE_CCACHE
+            NCCL_INCLUDE_DIR
+            NCCL_LIB_DIR
+            NCCL_LIBRARIES)
         ollama_append_cache_arg_if_set(_cmake_args ${_arg})
     endforeach()
 

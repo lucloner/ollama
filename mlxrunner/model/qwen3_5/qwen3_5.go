@@ -85,6 +85,9 @@ type Config struct {
 	PreciseGatedDeltaDecay bool                              `json:"-"`
 	NoncausalFullAttention bool                              `json:"-"`
 
+	// TP is runtime-only state installed by the runner before weight loading.
+	TP *nn.TensorParallel `json:"-"`
+
 	// Computed fields.
 	Scale        float32    `json:"-"`
 	RopeDim      int32      `json:"-"`
@@ -849,7 +852,7 @@ func (m *Model) LoadWeights(tensors map[string]*mlx.Array) error {
 	modelPrefix := layout.containerPrefix + layout.modelPrefix
 	cfg := m.Config
 
-	linears := model.NewLinearFactory(tensors, cfg.QuantGroupSize, cfg.QuantBits, cfg.QuantMode, cfg.TensorQuant)
+	linears := model.NewLinearFactory(tensors, cfg.QuantGroupSize, cfg.QuantBits, cfg.QuantMode, cfg.TensorQuant).WithTensorParallel(cfg.TP)
 
 	shouldShiftNormWeights := false
 	for name, t := range tensors {
@@ -942,7 +945,21 @@ func loadLayer(linears model.LinearFactory, tensors map[string]*mlx.Array, cfg *
 		if err != nil {
 			return nil, fmt.Errorf("layer %s: %w", layerPrefix, err)
 		}
-		lin.OutProj = linears.Make(layerPrefix + ".linear_attn.out_proj")
+		if cfg.TP != nil {
+			keyDim := cfg.LinearNumKeyHeads * cfg.LinearKeyHeadDim
+			valueDim := cfg.LinearNumValueHeads * cfg.LinearValueHeadDim
+			lin.InProjQKVZ, err = shardProjectionSections(lin.InProjQKVZ,
+				[]int32{keyDim, keyDim, valueDim, valueDim}, cfg.TP)
+			if err != nil {
+				return nil, fmt.Errorf("layer %s: shard QKVZ: %w", layerPrefix, err)
+			}
+			lin.InProjBA, err = shardProjectionSections(lin.InProjBA,
+				[]int32{cfg.LinearNumValueHeads, cfg.LinearNumValueHeads}, cfg.TP)
+			if err != nil {
+				return nil, fmt.Errorf("layer %s: shard BA: %w", layerPrefix, err)
+			}
+		}
+		lin.OutProj = linears.MakeRow(layerPrefix + ".linear_attn.out_proj")
 
 		convWeight := sanitizeConvWeight(tensors[layerPrefix+".linear_attn.conv1d.weight"])
 		if convWeight == nil {
@@ -960,6 +977,20 @@ func loadLayer(linears model.LinearFactory, tensors map[string]*mlx.Array, cfg *
 			layerPrefix+".linear_attn.A_log",
 			layerPrefix+".linear_attn.a_log",
 		)
+		if cfg.TP != nil {
+			keyDim := cfg.LinearNumKeyHeads * cfg.LinearKeyHeadDim
+			valueDim := cfg.LinearNumValueHeads * cfg.LinearValueHeadDim
+			shardedConv, err := shardProjectionSections(nn.NewLinear(convWeight, nil),
+				[]int32{keyDim, keyDim, valueDim}, cfg.TP)
+			if err != nil {
+				return nil, fmt.Errorf("layer %s: shard conv1d: %w", layerPrefix, err)
+			}
+			convWeight = shardedConv.(*nn.Linear).Weight
+			// NormWeight is shared across value heads; dt_bias and A_log are
+			// per-value-head vectors and follow the local head partition.
+			lin.DtBias = cfg.TP.Shard(lin.DtBias, 0)
+			lin.ALog = cfg.TP.Shard(lin.ALog, 0)
+		}
 		if lin.ALog != nil {
 			lin.AExp = mlx.Exp(lin.ALog.AsType(mlx.DTypeFloat32))
 		}
@@ -980,10 +1011,10 @@ func loadLayer(linears model.LinearFactory, tensors map[string]*mlx.Array, cfg *
 		layer.Linear = lin
 	} else {
 		attn := &FullAttention{}
-		attn.QProj = linears.Make(layerPrefix + ".self_attn.q_proj")
-		attn.KProj = linears.Make(layerPrefix + ".self_attn.k_proj")
-		attn.VProj = linears.Make(layerPrefix + ".self_attn.v_proj")
-		attn.OProj = linears.Make(layerPrefix + ".self_attn.o_proj")
+		attn.QProj = linears.MakeColumn(layerPrefix + ".self_attn.q_proj")
+		attn.KProj = linears.MakeColumn(layerPrefix + ".self_attn.k_proj")
+		attn.VProj = linears.MakeColumn(layerPrefix + ".self_attn.v_proj")
+		attn.OProj = linears.MakeRow(layerPrefix + ".self_attn.o_proj")
 
 		attn.QNorm = loadNorm(tensors, layerPrefix+".self_attn.q_norm.weight", shiftNorms, cfg.RMSNormEps)
 		attn.KNorm = loadNorm(tensors, layerPrefix+".self_attn.k_norm.weight", shiftNorms, cfg.RMSNormEps)
@@ -1010,9 +1041,9 @@ func loadLayer(linears model.LinearFactory, tensors map[string]*mlx.Array, cfg *
 		}
 		moe.SwitchMLP = switchMLP
 
-		sharedGateProj := linears.Make(layerPrefix + ".mlp.shared_expert.gate_proj")
-		sharedUpProj := linears.Make(layerPrefix + ".mlp.shared_expert.up_proj")
-		sharedDownProj := linears.Make(layerPrefix + ".mlp.shared_expert.down_proj")
+		sharedGateProj := linears.MakeColumn(layerPrefix + ".mlp.shared_expert.gate_proj")
+		sharedUpProj := linears.MakeColumn(layerPrefix + ".mlp.shared_expert.up_proj")
+		sharedDownProj := linears.MakeRow(layerPrefix + ".mlp.shared_expert.down_proj")
 		if sharedGateProj != nil && sharedUpProj != nil && sharedDownProj != nil {
 			moe.SharedExpert = &DenseMLP{
 				GateProj: sharedGateProj,
@@ -1025,9 +1056,9 @@ func loadLayer(linears model.LinearFactory, tensors map[string]*mlx.Array, cfg *
 		layer.MLP = moe
 	} else {
 		mlp := &DenseMLP{
-			GateProj: linears.Make(layerPrefix + ".mlp.gate_proj"),
-			UpProj:   linears.Make(layerPrefix + ".mlp.up_proj"),
-			DownProj: linears.Make(layerPrefix + ".mlp.down_proj"),
+			GateProj: linears.MakeColumn(layerPrefix + ".mlp.gate_proj"),
+			UpProj:   linears.MakeColumn(layerPrefix + ".mlp.up_proj"),
+			DownProj: linears.MakeRow(layerPrefix + ".mlp.down_proj"),
 		}
 		if mlp.GateProj == nil || mlp.UpProj == nil || mlp.DownProj == nil {
 			return nil, fmt.Errorf("layer %s: missing dense mlp projections", layerPrefix)
@@ -1065,16 +1096,17 @@ func (m *Model) loadMTPHead(linears model.LinearFactory, tensors map[string]*mlx
 }
 
 func (a *FullAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, positions *mlx.Array, B, L int32, cfg *Config, mropeCos, mropeSin *mlx.Array) *mlx.Array {
+	heads, kvHeads := cfg.LocalAttentionHeads(), cfg.LocalKeyValueHeads()
 	qg := a.QProj.Forward(x)
-	qg = mlx.Reshape(qg, B, L, cfg.NumAttentionHeads, cfg.HeadDim*2)
-	q := mlx.SliceStartStop(qg, []int32{0, 0, 0, 0}, []int32{B, L, cfg.NumAttentionHeads, cfg.HeadDim})
-	gate := mlx.SliceStartStop(qg, []int32{0, 0, 0, cfg.HeadDim}, []int32{B, L, cfg.NumAttentionHeads, cfg.HeadDim * 2})
-	gate = mlx.Reshape(gate, B, L, cfg.NumAttentionHeads*cfg.HeadDim)
+	qg = mlx.Reshape(qg, B, L, heads, cfg.HeadDim*2)
+	q := mlx.SliceStartStop(qg, []int32{0, 0, 0, 0}, []int32{B, L, heads, cfg.HeadDim})
+	gate := mlx.SliceStartStop(qg, []int32{0, 0, 0, cfg.HeadDim}, []int32{B, L, heads, cfg.HeadDim * 2})
+	gate = mlx.Reshape(gate, B, L, heads*cfg.HeadDim)
 
 	k := a.KProj.Forward(x)
 	v := a.VProj.Forward(x)
-	k = mlx.Reshape(k, B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
-	v = mlx.Reshape(v, B, L, cfg.NumKeyValueHeads, cfg.HeadDim)
+	k = mlx.Reshape(k, B, L, kvHeads, cfg.HeadDim)
+	v = mlx.Reshape(v, B, L, kvHeads, cfg.HeadDim)
 
 	q = a.QNorm.Forward(q, cfg.RMSNormEps)
 	k = a.KNorm.Forward(k, cfg.RMSNormEps)
@@ -1107,7 +1139,7 @@ func (a *FullAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, pos
 		mask = nn.AttentionMask{}
 	}
 	out := nn.ScaledDotProductAttention(b, q, cfg.Scale, kv, nn.WithMask(mask))
-	out = mlx.Reshape(mlx.Transpose(out, 0, 2, 1, 3), B, L, cfg.NumAttentionHeads*cfg.HeadDim)
+	out = mlx.Reshape(mlx.Transpose(out, 0, 2, 1, 3), B, L, heads*cfg.HeadDim)
 	gateSigmoid := mlx.Sigmoid(gate)
 	out = mlx.Mul(out, gateSigmoid)
 	out = a.OProj.Forward(out)
@@ -1115,15 +1147,15 @@ func (a *FullAttention) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, pos
 }
 
 func (g *GatedDeltaNet) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, B, L int32, cfg *Config) *mlx.Array {
-	keyDim := cfg.LinearNumKeyHeads * cfg.LinearKeyHeadDim
-	valueDim := cfg.LinearNumValueHeads * cfg.LinearValueHeadDim
+	keyDim := cfg.LocalLinearKeyHeads() * cfg.LinearKeyHeadDim
+	valueDim := cfg.LocalLinearValueHeads() * cfg.LinearValueHeadDim
 	qkvDim := 2*keyDim + valueDim
 
 	mixedQKVZ := g.InProjQKVZ.Forward(x)
 	mixedBA := g.InProjBA.Forward(x)
 	qkv := mlx.SliceStartStop(mixedQKVZ, []int32{0, 0, 0}, []int32{B, L, qkvDim})
 	z := mlx.SliceStartStop(mixedQKVZ, []int32{0, 0, qkvDim}, []int32{B, L, qkvDim + valueDim})
-	z = mlx.Reshape(z, B, L, cfg.LinearNumValueHeads, cfg.LinearValueHeadDim)
+	z = mlx.Reshape(z, B, L, cfg.LocalLinearValueHeads(), cfg.LinearValueHeadDim)
 	convTail := cfg.LinearConvKernelDim - 1
 	var rc cache.Recurrent
 	opts := make([]nn.RecurrentOption, 0, 3)
@@ -1143,7 +1175,7 @@ func (g *GatedDeltaNet) Forward(x *mlx.Array, b *batch.Batch, c cache.Layer, B, 
 	} else {
 		opts = append(opts, nn.WithRecurrentState(
 			mlx.Zeros(x.DType(), int(B), int(convTail), qkv.Dim(2)),
-			mlx.Zeros(mlx.DTypeFloat32, int(B), int(cfg.LinearNumValueHeads), int(cfg.LinearValueHeadDim), int(cfg.LinearKeyHeadDim)),
+			mlx.Zeros(mlx.DTypeFloat32, int(B), int(cfg.LocalLinearValueHeads()), int(cfg.LinearValueHeadDim), int(cfg.LinearKeyHeadDim)),
 		))
 	}
 
@@ -1295,6 +1327,10 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden
 			c = caches[i]
 		}
 		h = layer.Forward(h, b, c, positions, B, L, m.Config, mropeCos, mropeSin)
+		if m.TP != nil {
+			// Keep each rank's collective graph bounded on Windows MLX/NCCL.
+			mlx.Eval(h)
+		}
 		if slices.Contains(m.auxHiddenLayers, i) {
 			features = append(features, h)
 		}
@@ -1308,6 +1344,13 @@ func (m *Model) Forward(b *batch.Batch, caches []cache.Layer) (hidden, auxHidden
 
 func (m *Model) Unembed(x *mlx.Array) *mlx.Array {
 	return m.LMHead.Forward(x)
+}
+
+func (m *Model) OutputDim() int32 {
+	if m.LMHead != nil {
+		return m.LMHead.OutputDim()
+	}
+	return m.VocabSize
 }
 
 // mtpDraft is the model viewed as its own draft: the same struct, carrying
@@ -1378,10 +1421,10 @@ func (m *Model) Tokenizer() *tokenizer.Tokenizer {
 func (m *Model) NewCaches() []cache.Cache {
 	caches := make([]cache.Cache, len(m.Layers))
 	convTail := m.LinearConvKernelDim - 1
-	convDim := 2*m.LinearNumKeyHeads*m.LinearKeyHeadDim + m.LinearNumValueHeads*m.LinearValueHeadDim
+	convDim := 2*m.LocalLinearKeyHeads()*m.LinearKeyHeadDim + m.LocalLinearValueHeads()*m.LinearValueHeadDim
 	for i, layer := range m.Layers {
 		if layer.IsLinear {
-			caches[i] = cache.NewRecurrentCache(convTail, convDim, m.LinearNumValueHeads, m.LinearValueHeadDim, m.LinearKeyHeadDim)
+			caches[i] = cache.NewRecurrentCache(convTail, convDim, m.LocalLinearValueHeads(), m.LinearValueHeadDim, m.LinearKeyHeadDim)
 		} else {
 			caches[i] = cache.NewKVCache()
 		}

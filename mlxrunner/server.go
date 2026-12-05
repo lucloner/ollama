@@ -19,8 +19,55 @@ import (
 	"github.com/ollama/ollama/logutil"
 	"github.com/ollama/ollama/mlx"
 	"github.com/ollama/ollama/mlx/mlxthread"
+	"github.com/ollama/ollama/mlxrunner/nn"
 	"github.com/ollama/ollama/mlxrunner/sample"
 )
+
+func printMLXRuntimeBrief(modelName string, runner *Runner, loadDuration time.Duration) {
+	device := "cpu"
+	activeGPU := -1
+	gpuCount := 0
+	if mlx.GPUIsAvailable() {
+		device = "gpu"
+		activeGPU = mlx.DefaultDevice().Index()
+		gpuCount = mlx.GPUDeviceCount()
+	}
+
+	fmt.Fprintln(os.Stderr, "===============================================================================")
+	fmt.Fprintln(os.Stderr, " [MLX-SERVER RUNTIME CONFIGURATION]")
+	fmt.Fprintf(os.Stderr, "   Model Name            : %s\n", modelName)
+	fmt.Fprintf(os.Stderr, "   MLX Version           : %s\n", mlx.Version())
+	fmt.Fprintf(os.Stderr, "   Device                : %s\n", device)
+	if gpuCount > 0 {
+		fmt.Fprintf(os.Stderr, "   Active GPU            : GPU%d\n", activeGPU)
+		fmt.Fprintf(os.Stderr, "   GPUs Detected         : %d\n", gpuCount)
+		for i := 0; i < gpuCount; i++ {
+			info, err := mlx.GPUDeviceInfo(i)
+			if err != nil {
+				continue
+			}
+			fmt.Fprintf(os.Stderr,
+				"     GPU%-15d : %s | %s | %d.%d | total %s | free %s | %s\n",
+				i, info.Name, info.Architecture,
+				info.ComputeCapabilityMajor, info.ComputeCapabilityMinor,
+				mlx.PrettyBytes(int(info.TotalMemory)),
+				mlx.PrettyBytes(int(info.FreeMemory)), info.PCIBusID)
+		}
+	}
+	fmt.Fprintf(os.Stderr, "   Context Length        : %d\n", runner.contextLength)
+	fmt.Fprintf(os.Stderr, "   Parallel Slots        : %d\n", runner.parallel)
+	fmt.Fprintf(os.Stderr, "   Active Memory         : %s\n", mlx.PrettyBytes(mlx.ActiveMemory()))
+	fmt.Fprintf(os.Stderr, "   Cache Memory          : %s\n", mlx.PrettyBytes(mlx.CacheMemory()))
+	if runner.tp != nil {
+		fmt.Fprintf(os.Stderr, "   Distributed NCCL      : available (rank %d/%d; model tensor parallel enabled)\n", runner.tp.Rank+1, runner.tp.World)
+	} else if mlx.DistributedIsAvailable("nccl") {
+		fmt.Fprintln(os.Stderr, "   Distributed NCCL      : available (runner world size 1; weight sharding not enabled)")
+	} else {
+		fmt.Fprintln(os.Stderr, "   Distributed NCCL      : unavailable")
+	}
+	fmt.Fprintf(os.Stderr, "   Model Load Time       : %s\n", loadDuration.Round(time.Millisecond))
+	fmt.Fprintln(os.Stderr, "===============================================================================")
+}
 
 func Execute(args []string) error {
 	slog.SetDefault(logutil.NewLogger(os.Stderr, envconfig.LogLevel()))
@@ -38,9 +85,26 @@ func Execute(args []string) error {
 	_ = flagSet.Bool("verbose", false, "Enable debug logging")
 	flagSet.Parse(args)
 
+	tpWorld, _ := strconv.Atoi(os.Getenv("MLX_WORLD_SIZE"))
+	tpRank, _ := strconv.Atoi(os.Getenv("MLX_RANK"))
+	if tpWorld < 1 {
+		tpWorld = 1
+	}
+	if tpRank < 0 || tpRank >= tpWorld {
+		return fmt.Errorf("invalid MLX TP rank %d for world size %d", tpRank, tpWorld)
+	}
+	deviceIndex := tpRank
+	if configured, err := strconv.Atoi(os.Getenv("MLX_DEVICE_INDEX")); err == nil && configured >= 0 {
+		deviceIndex = configured
+	}
+	var tp *nn.TensorParallel
+
 	worker, err := mlxthread.Start("mlxrunner", func() error {
 		if err := mlx.CheckInit(); err != nil {
 			return fmt.Errorf("MLX not available: %w", err)
+		}
+		if tpWorld > 1 && !mlx.GPUIsAvailable() {
+			return fmt.Errorf("MLX tensor parallel requires a GPU backend")
 		}
 
 		if mlx.GPUIsAvailable() {
@@ -49,8 +113,21 @@ func Execute(args []string) error {
 					return fmt.Errorf("MLX CUDA initialization failed: %w", err)
 				}
 			}
-			mlx.SetDefaultDeviceGPU()
-			slog.Info("MLX engine initialized", "MLX version", mlx.Version(), "device", "gpu")
+			if tpWorld > 1 {
+				if !mlx.CUDAIsAvailable() || !mlx.DistributedIsAvailable("nccl") {
+					return fmt.Errorf("MLX tensor parallel requires CUDA and NCCL")
+				}
+				mlx.SetDefaultDeviceGPUIndex(deviceIndex)
+				group, err := mlx.DistributedInit(true, "nccl")
+				if err != nil {
+					return fmt.Errorf("initialize MLX NCCL group: %w", err)
+				}
+				tp = nn.NewTensorParallel(group)
+				slog.Info("MLX engine initialized", "MLX version", mlx.Version(), "device", "gpu", "tp_rank", tp.Rank, "tp_world", tp.World)
+			} else {
+				mlx.SetDefaultDeviceGPU()
+				slog.Info("MLX engine initialized", "MLX version", mlx.Version(), "device", "gpu")
+			}
 		} else {
 			slog.Info("MLX engine initialized", "MLX version", mlx.Version(), "device", "cpu")
 		}
@@ -64,15 +141,27 @@ func Execute(args []string) error {
 	runnerCtx, cancelRunner := context.WithCancel(context.Background())
 	defer cancelRunner()
 
+	parallel := int(envconfig.NumParallel())
+	if tp != nil {
+		// Collective order must match exactly across ranks. One request per rank
+		// keeps batch composition and KV-cache operations deterministic.
+		parallel = 1
+	}
 	runner := Runner{
 		parallelContext: contextHint,
-		parallel:        int(envconfig.NumParallel()),
+		parallel:        parallel,
 		Requests:        make(chan queuedRequest),
 		mlxThread:       worker,
+		tp:              tp,
 	}
 
+	loadStarted := time.Now()
 	if err := worker.Do(context.Background(), func() error {
-		return runner.Load(modelName)
+		if err := runner.Load(modelName); err != nil {
+			return err
+		}
+		printMLXRuntimeBrief(modelName, &runner, time.Since(loadStarted))
+		return nil
 	}); err != nil {
 		return err
 	}

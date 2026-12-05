@@ -155,6 +155,56 @@ func deviceInfoString(info C.mlx_device_info, key string) (string, error) {
 
 // CheckCUDADeviceSupport verifies that this MLX build contains code compatible
 // with the first CUDA device.
+// GPUDeviceCount returns the number of available MLX GPU devices.
+func GPUDeviceCount() int {
+	var count C.int
+	mlxCheck(C.mlx_device_count(&count, C.MLX_GPU))
+	return int(count)
+}
+
+// DeviceInfo summarizes an MLX GPU device for runtime banners and diagnostics.
+type DeviceInfo struct {
+	Name                   string
+	Architecture           string
+	UUID                   string
+	PCIBusID               string
+	ComputeCapabilityMajor int
+	ComputeCapabilityMinor int
+	TotalMemory            uint64
+	FreeMemory             uint64
+}
+
+// GPUDeviceInfo returns information for the requested CUDA device index.
+func GPUDeviceInfo(index int) (DeviceInfo, error) {
+	dev := mlxCheck(C.mlx_device_new_type(C.MLX_GPU, C.int(index)))
+	defer freeDevice(dev)
+	info := mlxCheck(C.mlx_device_info_new())
+	defer freeDeviceInfo(info)
+	if err := mlxError(C.mlx_device_info_get(&info, dev)); err != nil {
+		return DeviceInfo{}, fmt.Errorf("get CUDA device info: %w", err)
+	}
+
+	var result DeviceInfo
+	result.Name, _ = deviceInfoString(info, "device_name")
+	result.Architecture, _ = deviceInfoString(info, "architecture")
+	result.UUID, _ = deviceInfoString(info, "uuid")
+	result.PCIBusID, _ = deviceInfoString(info, "pci_bus_id")
+	sizeValue := func(key string) uint64 {
+		cKey := C.CString(key)
+		defer C.free(unsafe.Pointer(cKey))
+		var value C.size_t
+		if mlxError(C.mlx_device_info_get_size(&value, info, cKey)) != nil {
+			return 0
+		}
+		return uint64(value)
+	}
+	result.ComputeCapabilityMajor = int(sizeValue("compute_capability_major"))
+	result.ComputeCapabilityMinor = int(sizeValue("compute_capability_minor"))
+	result.TotalMemory = sizeValue("total_memory")
+	result.FreeMemory = sizeValue("free_memory")
+	return result, nil
+}
+
 func CheckCUDADeviceSupport() error {
 	device := mlxCheck(C.mlx_device_new_type(C.MLX_GPU, 0))
 	defer freeDevice(device)

@@ -462,13 +462,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 
 	// GPU layer offloading — only pass if user explicitly set it (non-default).
 	// Default behavior: let llama-server auto-detect via -ngl auto.
-	if launch.opts.NumGPU > 0 {
-		params = append(params, "-ngl", strconv.Itoa(launch.opts.NumGPU))
-	} else if launch.opts.NumGPU == 0 {
-		// Explicit 0 means CPU only
-		params = append(params, "-ngl", "0")
-	}
-	// NumGPU == -1 (default): don't pass -ngl, let llama-server auto-detect
+	params = appendNumGPUArgs(params, launch.opts, launch.embedding, launch.decision)
 
 	// Thread count — only pass if user explicitly set it.
 	// Default behavior: let llama-server auto-detect.
@@ -512,9 +506,17 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 func SetupLlamaServerCommandEnv(cmd *exec.Cmd, exe string, gpuLibs []string, extraEnvs map[string]string) {
 	cmd.Env = os.Environ()
 
-	envUpdates := make(map[string]string, len(extraEnvs)+2)
+	envUpdates := make(map[string]string, len(extraEnvs)+4)
 	for k, v := range extraEnvs {
 		envUpdates[k] = v
+	}
+
+	// Preset battle-tested defaults for CUDA NVLink P2P connections and RAM cache limit
+	if _, ok := envUpdates["CUDA_DEVICE_MAX_CONNECTIONS"]; !ok && os.Getenv("CUDA_DEVICE_MAX_CONNECTIONS") == "" {
+		envUpdates["CUDA_DEVICE_MAX_CONNECTIONS"] = "16"
+	}
+	if _, ok := envUpdates["LLAMA_ARG_CACHE_RAM"]; !ok && os.Getenv("LLAMA_ARG_CACHE_RAM") == "" {
+		envUpdates["LLAMA_ARG_CACHE_RAM"] = "8192"
 	}
 
 	libraryPaths := llamaServerLibraryPaths(exe, gpuLibs, envUpdates)
@@ -889,6 +891,58 @@ const (
 	draftTypeEagle3 = "draft-eagle3"
 )
 
+// draftBackendSamplingEnabled reports whether the backend draft sampler may be
+// requested at all.
+//
+// llama.cpp rejects backend sampling under SPLIT_MODE_TENSOR: output logits
+// are sharded across GPUs, so the sampling kernel cannot reduce them across
+// devices. llama-context.cpp's set_sampler erases the sampler and falls back
+// to CPU sampling, leaving a wasted sampler offload attempt and scheduler
+// reserve churn on every speculative init.
+//
+// Backend sampling is opt-in (OLLAMA_SPEC_BACKEND_SAMPLING=1). Sharding a
+// draft model's logits across GPUs saves little compared to the extra
+// round trip of CPU sampling, so the default stays on the CPU path.
+func draftBackendSamplingEnabled(opts api.Options) bool {
+	if opts.MainGPU != nil {
+		// appendMainGPUArgs passes "--split-mode none", which overrides the env var
+		return true
+	}
+	// The runner inherits the parent environment, so an explicitly requested
+	// LLAMA_ARG_SPLIT_MODE=tensor is the one case we can detect from here.
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("LLAMA_ARG_SPLIT_MODE")), "tensor") {
+		return false
+	}
+	return os.Getenv("OLLAMA_SPEC_BACKEND_SAMPLING") == "1"
+}
+
+// appendNumGPUArgs selects the -ngl (GPU layer offload) argument.
+//
+// Embedding and decision models are forced onto the CPU. Their workloads are
+// small and latency-insensitive, and when they share the machine with a
+// large chat model their layers would otherwise be auto-offloaded onto the
+// same GPUs. That fragments the VRAM of a dual-card pair and desyncs it,
+// because the embedding/decision weights are sharded differently from the
+// chat model's. Keeping them on the CPU leaves the paired GPUs intact for
+// the model that actually needs them.
+//
+// Every other model keeps the upstream behavior: pass -ngl only when the
+// user set NumGPU explicitly, and let llama-server auto-detect otherwise.
+func appendNumGPUArgs(params []string, opts api.Options, embedding, decision bool) []string {
+	if embedding || decision {
+		return append(params, "-ngl", "0")
+	}
+	if opts.NumGPU > 0 {
+		return append(params, "-ngl", strconv.Itoa(opts.NumGPU))
+	}
+	if opts.NumGPU == 0 {
+		// Explicit 0 means CPU only
+		return append(params, "-ngl", "0")
+	}
+	// NumGPU == -1 (default): don't pass -ngl, let llama-server auto-detect
+	return params
+}
+
 func appendDraftArgs(params []string, draftType, draftModelPath string, opts api.Options) []string {
 	if draftType == "" && draftModelPath == "" {
 		return params
@@ -901,7 +955,7 @@ func appendDraftArgs(params []string, draftType, draftModelPath string, opts api
 		params = append(params, "--spec-type", draftType)
 	}
 	params = append(params, "--spec-draft-n-max", strconv.Itoa(opts.DraftNumPredict))
-	if draftType == draftTypeMTP {
+	if draftType == draftTypeMTP && draftBackendSamplingEnabled(opts) {
 		params = append(params, "--spec-draft-backend-sampling")
 	}
 	if draftModelPath != "" {

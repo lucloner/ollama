@@ -234,6 +234,8 @@ var (
 	EnableVulkan = BoolWithDefault("OLLAMA_VULKAN")
 	// EnableIntegratedGPU controls whether integrated GPUs may be selected.
 	EnableIntegratedGPU = BoolWithDefault("OLLAMA_IGPU_ENABLE")
+	// CloudEnv checks the OLLAMA_CLOUD environment variable.
+	CloudEnv = Bool("OLLAMA_CLOUD")
 	// NoCloudEnv checks the OLLAMA_NO_CLOUD environment variable.
 	NoCloudEnv = Bool("OLLAMA_NO_CLOUD")
 	// CreateRemote forces model creation through the server API even when the server is local.
@@ -329,6 +331,7 @@ func AsMap() map[string]EnvVar {
 		"OLLAMA_MAX_TRANSFER_STREAMS": {"OLLAMA_MAX_TRANSFER_STREAMS", MaxTransferStreams(), "Maximum parallel transfer streams for safetensors model pulls/pushes (default 4)"},
 		"OLLAMA_MAX_QUEUE":            {"OLLAMA_MAX_QUEUE", MaxQueue(), "Maximum number of queued requests"},
 		"OLLAMA_MODELS":               {"OLLAMA_MODELS", Models(), "The path to the models directory"},
+		"OLLAMA_CLOUD":                {"OLLAMA_CLOUD", CloudEnv(), "Enable Ollama cloud features (remote inference and web search)"},
 		"OLLAMA_NO_CLOUD":             {"OLLAMA_NO_CLOUD", NoCloud(), "Disable Ollama cloud features (remote inference and web search)"},
 		"OLLAMA_NOHISTORY":            {"OLLAMA_NOHISTORY", NoHistory(), "Do not preserve readline history"},
 		"OLLAMA_NOPRUNE":              {"OLLAMA_NOPRUNE", NoPrune(), "Do not prune model blobs on startup"},
@@ -437,10 +440,14 @@ func ReloadServerConfig() {
 	loadServerConfig()
 }
 
-// NoCloud returns true if Ollama cloud features are disabled,
-// checking both the OLLAMA_NO_CLOUD environment variable and
+// NoCloud returns true if Ollama cloud features are disabled.
+// When OLLAMA_CLOUD is set to true/1, cloud features are always enabled (returns false).
+// Otherwise, checks both the OLLAMA_NO_CLOUD environment variable and
 // the disable_ollama_cloud field in ~/.ollama/server.json.
 func NoCloud() bool {
+	if CloudEnv() {
+		return false
+	}
 	if NoCloudEnv() {
 		return true
 	}
@@ -451,6 +458,9 @@ func NoCloud() bool {
 // NoCloudSource returns the source of the cloud-disabled decision.
 // Returns "none", "env", "config", or "both".
 func NoCloudSource() string {
+	if CloudEnv() {
+		return "none"
+	}
 	envDisabled := NoCloudEnv()
 	loadServerConfig()
 	configDisabled := cachedServerConfig().DisableOllamaCloud
