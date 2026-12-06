@@ -422,6 +422,18 @@ function(ollama_append_cuda_toolkit_args output backend)
         if(NOT "${_cuda_root}" STREQUAL "")
             ollama_escape_cmake_list("${_cuda_root}" _value)
             set(${output} ${${output}} "-DCUDAToolkit_ROOT=${_value}" PARENT_SCOPE)
+            # Pin the compiler too. CUDAToolkit_ROOT only tells CMake where the
+            # toolkit lives; the compiler search still walks PATH, and vcvars64
+            # puts a registry-installed CUDA (v10.2 here) ahead of the requested
+            # one. That nvcc rejects VS2022 and the "-t 2" flag MLX passes, so
+            # the CUDA language check fails with "nvcc fatal : Unknown option".
+            if(WIN32)
+                set(_nvcc "${_cuda_root}/bin/nvcc.exe")
+                if(EXISTS "${_nvcc}")
+                    ollama_escape_cmake_list("${_nvcc}" _nvcc_value)
+                    set(${output} ${${output}} "-DCMAKE_CUDA_COMPILER=${_nvcc_value}" PARENT_SCOPE)
+                endif()
+            endif()
         endif()
     endif()
 endfunction()
@@ -954,6 +966,7 @@ foreach(_backend IN LISTS OLLAMA_MLX_BACKENDS)
         ollama_append_cache_arg_if_set(_mlx_cuda_args CMAKE_CUDA_ARCHITECTURES)
         ollama_append_cache_arg_if_set(_mlx_cuda_args MLX_CUDA_ARCHITECTURES)
         ollama_append_cache_arg_if_set(_mlx_cuda_args CMAKE_CUDA_FLAGS)
+        ollama_append_cuda_toolkit_args(_mlx_cuda_args ${_backend})
         ollama_add_mlx_build(cuda_v13
             PRESET ${_mlx_cuda_preset}
             RUNNER_DIR mlx_cuda_v13
