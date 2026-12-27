@@ -31,6 +31,14 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
   tuning from upstream #34153 at head size 64 on RDNA2 cards with AMD's Windows
   driver, where it more than halves prompt speed. Remove it once upstream fixes
   this.
+- `002-local-features.patch` - local runtime features that upstream does not
+  carry: the Windows `CTRL_CLOSE_EVENT` console handler (so closing the console
+  window shuts the server down instead of leaving an orphan holding GPU
+  memory) and the NVLink traffic statistics in `ggml-cuda.cu` (NVML field IDs
+  138-141, with a software peer-copy fallback). It touches
+  `tools/server/server.cpp` and `ggml/src/ggml-cuda/ggml-cuda.cu`.
+  Note: `CUDA_DEVICE_MAX_CONNECTIONS` is deliberately *not* set by the library;
+  the launcher exports it for the whole process tree.
 - `compat.cmake` - CMake glue that invokes the shared
   `cmake/apply-git-patches.cmake` idempotent applier (used by
   `llama/server/CMakeLists.txt`) for every `*.patch` under

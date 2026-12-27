@@ -14,3 +14,8 @@ llama/build-info.cpp linguist-generated
 * text=auto
 *.go text eol=lf
 model/renderers/testdata/inkling2_chat_template.jinja text eol=lf
+
+# The compat patches are applied with git apply, which parses the hunk
+# headers against the file bytes. A CRLF patch fails with "corrupt patch",
+# and core.autocrlf would rewrite them on checkout, so pin them to LF.
+llama/compat/*.patch text eol=lf
