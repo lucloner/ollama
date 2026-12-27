@@ -422,6 +422,18 @@ function(ollama_append_cuda_toolkit_args output backend)
         if(NOT "${_cuda_root}" STREQUAL "")
             ollama_escape_cmake_list("${_cuda_root}" _value)
             set(${output} ${${output}} "-DCUDAToolkit_ROOT=${_value}" PARENT_SCOPE)
+            # Pin the compiler too. CUDAToolkit_ROOT only tells CMake where the
+            # toolkit lives; the compiler search still walks PATH, and vcvars64
+            # puts a registry-installed CUDA (v10.2 here) ahead of the requested
+            # one. That nvcc rejects VS2022 and the "-t 2" flag MLX passes, so
+            # the CUDA language check fails with "nvcc fatal : Unknown option".
+            if(WIN32)
+                set(_nvcc "${_cuda_root}/bin/nvcc.exe")
+                if(EXISTS "${_nvcc}")
+                    ollama_escape_cmake_list("${_nvcc}" _nvcc_value)
+                    set(${output} ${${output}} "-DCMAKE_CUDA_COMPILER=${_nvcc_value}" PARENT_SCOPE)
+                endif()
+            endif()
         endif()
     endif()
 endfunction()
@@ -608,6 +620,30 @@ function(ollama_add_mlx_build name)
             CMAKE_INCLUDE_PATH
             CMAKE_LIBRARY_PATH
             CMAKE_PREFIX_PATH)
+        ollama_append_cache_arg_if_set(_cmake_args ${_arg})
+    endforeach()
+    # MLX's own FetchContent dependencies are not part of ollama's forward list
+    # above. An offline/local-source build must pass them through explicitly or
+    # MLX will try to download them (which fails on this host: direct GitHub
+    # clones time out and release-asset URLs are blocked).
+    # MLX_USE_CCACHE must be forwarded too: with it ON, ccache is injected as
+    # CMAKE_CXX_COMPILER_LAUNCHER and on this host it reports success without
+    # writing the object file, so mlx_version.dir/version.cpp.obj never appears
+    # and the link fails with LNK1181.
+    foreach(_arg IN ITEMS
+            FETCHCONTENT_SOURCE_DIR_OPENBLAS
+            FETCHCONTENT_SOURCE_DIR_JSON
+            FETCHCONTENT_SOURCE_DIR_CUTLASS
+            FETCHCONTENT_SOURCE_DIR_CCCL
+            FETCHCONTENT_SOURCE_DIR_FMT
+            FETCHCONTENT_SOURCE_DIR_NVTX3
+            FETCHCONTENT_SOURCE_DIR_CUDNN
+            FETCHCONTENT_SOURCE_DIR_DLFCN-WIN32
+            FETCHCONTENT_FULLY_DISCONNECTED
+            MLX_USE_CCACHE
+            NCCL_INCLUDE_DIR
+            NCCL_LIB_DIR
+            NCCL_LIBRARIES)
         ollama_append_cache_arg_if_set(_cmake_args ${_arg})
     endforeach()
 
@@ -930,6 +966,7 @@ foreach(_backend IN LISTS OLLAMA_MLX_BACKENDS)
         ollama_append_cache_arg_if_set(_mlx_cuda_args CMAKE_CUDA_ARCHITECTURES)
         ollama_append_cache_arg_if_set(_mlx_cuda_args MLX_CUDA_ARCHITECTURES)
         ollama_append_cache_arg_if_set(_mlx_cuda_args CMAKE_CUDA_FLAGS)
+        ollama_append_cuda_toolkit_args(_mlx_cuda_args ${_backend})
         ollama_add_mlx_build(cuda_v13
             PRESET ${_mlx_cuda_preset}
             RUNNER_DIR mlx_cuda_v13

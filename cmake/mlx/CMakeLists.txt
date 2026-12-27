@@ -157,17 +157,23 @@ if(_cudnn_root)
     list(APPEND MLX_RUNTIME_SEARCH_DIRS ${CUDNN_BIN_SUBDIRS})
 endif()
 # Add build output directory and MLX dependency build directories.
-list(APPEND MLX_RUNTIME_SEARCH_DIRS ${OLLAMA_BUILD_DIR})
+list(APPEND MLX_RUNTIME_SEARCH_DIRS ${OLLAMA_BUILD_DIR} ${CMAKE_BINARY_DIR})
 if(UNIX AND NOT APPLE)
     list(APPEND MLX_RUNTIME_SEARCH_DIRS ${CMAKE_CXX_IMPLICIT_LINK_DIRECTORIES})
 endif()
 # OpenBLAS DLL location (pre-built zip extracts into openblas-src/bin/).
 list(APPEND MLX_RUNTIME_SEARCH_DIRS ${CMAKE_BINARY_DIR}/_deps/openblas-src/bin)
+if(openblas_SOURCE_DIR)
+    list(APPEND MLX_RUNTIME_SEARCH_DIRS ${openblas_SOURCE_DIR}/bin)
+endif()
 # NCCL: on Linux, if real NCCL is found, cmake bundles libnccl.so via the
 # regex below. If NCCL is not found, MLX links a static stub (OBJECT lib)
 # so there is no runtime dependency. This path covers the stub build dir
 # for windows so we include the DLL in our dependencies.
 list(APPEND MLX_RUNTIME_SEARCH_DIRS ${CMAKE_BINARY_DIR}/_deps/mlx-build/mlx/distributed/nccl/nccl_stub-prefix/src/nccl_stub-build/Release)
+if(NCCL_LIB_DIR)
+    list(APPEND MLX_RUNTIME_SEARCH_DIRS ${NCCL_LIB_DIR})
+endif()
 
 # Non-link-time deps stay explicit; link-time deps derive from the mlx target.
 set(MLX_INCLUDE_REGEXES cublas cublasLt cudart cufft nvrtc nvrtc-builtins cudnn nccl cusolver cusparse nv[Jj]it[Ll]ink openblas gfortran quadmath)
@@ -333,11 +339,20 @@ if(_mlx_jit_cccl_include_dir)
     endforeach()
 endif()
 if(EXISTS ${CMAKE_BINARY_DIR}/_deps/cutlass-src/include/cute)
+    set(_mlx_jit_cutlass_include_dir "${CMAKE_BINARY_DIR}/_deps/cutlass-src/include")
+elseif(FETCHCONTENT_SOURCE_DIR_CUTLASS AND EXISTS "${FETCHCONTENT_SOURCE_DIR_CUTLASS}/include/cute")
+    # The offline build overrides the CUTLASS source with a local checkout, so
+    # there is no _deps/cutlass-src to copy from. Without this the CUTLASS
+    # headers never reach the install tree and the MLX JIT fails to compile the
+    # quantized kernels with "cannot open source file cute/numeric/numeric_types.hpp".
+    set(_mlx_jit_cutlass_include_dir "${FETCHCONTENT_SOURCE_DIR_CUTLASS}/include")
+endif()
+if(_mlx_jit_cutlass_include_dir)
     foreach(_dst IN LISTS OLLAMA_MLX_JIT_INCLUDE_DESTINATIONS)
-        install(DIRECTORY ${CMAKE_BINARY_DIR}/_deps/cutlass-src/include/cute
+        install(DIRECTORY "${_mlx_jit_cutlass_include_dir}/cute"
             DESTINATION ${_dst}
             COMPONENT MLX)
-        install(DIRECTORY ${CMAKE_BINARY_DIR}/_deps/cutlass-src/include/cutlass
+        install(DIRECTORY "${_mlx_jit_cutlass_include_dir}/cutlass"
             DESTINATION ${_dst}
             COMPONENT MLX)
     endforeach()
