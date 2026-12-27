@@ -57,6 +57,20 @@ func TestStatusWriterCapturesErrorLine(t *testing.T) {
 	}
 }
 
+func TestStatusWriterIgnoresStructuredWarnings(t *testing.T) {
+	log := "time=2026-11-25T20:43:19.313+08:00 level=WARN source=runner.go:384 " +
+		"msg=\"Unable to query MLX recommended working set; using pageable memory\" " +
+		"error=\"mlx: no max_recommended_working_set_size in device info\"\n"
+
+	w := NewStatusWriter(io.Discard)
+	if _, err := w.Write([]byte(log)); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.LastError(); got != "" {
+		t.Fatalf("LastError = %q, want empty for structured WARN", got)
+	}
+}
+
 func TestStatusWriterAccumulatesErrorLines(t *testing.T) {
 	w := NewStatusWriter(io.Discard)
 	if _, err := w.Write([]byte("error: failed to initialize the Metal library\n")); err != nil {

@@ -9,6 +9,13 @@ type Device struct {
 	ctx C.mlx_device
 }
 
+// Index returns the device index within its device type.
+func (d Device) Index() int {
+	var index C.int
+	mlxCheck(C.mlx_device_get_index(&index, d.ctx))
+	return int(index)
+}
+
 func (d Device) LogValue() slog.Value {
 	str := mlxCheck(C.mlx_string_new())
 	mlxCheck(C.mlx_device_tostring(&str, d.ctx))
@@ -48,9 +55,14 @@ func GPUIsAvailable() bool {
 	return bool(avail)
 }
 
-// SetDefaultDeviceGPU sets the default MLX device to GPU.
+// SetDefaultDeviceGPU sets the default MLX device to GPU 0.
 func SetDefaultDeviceGPU() {
-	dev := mlxCheck(C.mlx_device_new_type(C.MLX_GPU, 0))
+	SetDefaultDeviceGPUIndex(0)
+}
+
+// SetDefaultDeviceGPUIndex sets the default MLX device to a specific GPU.
+func SetDefaultDeviceGPUIndex(index int) {
+	dev := mlxCheck(C.mlx_device_new_type(C.MLX_GPU, C.int(index)))
 	mlxCheck(C.mlx_set_default_device(dev))
 	freeDevice(dev)
 	resetDefaultStreamCache()

@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,7 +25,21 @@ import (
 )
 
 func prefillChunkSize() int {
-	return 2 << 10
+	const defaultChunkSize = 2 << 10
+	if raw := os.Getenv("OLLAMA_MLX_PREFILL_CHUNK_SIZE"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	// A 2048-token Flint prefill can consume nearly all 24 GiB on each
+	// Windows TP rank after a long decode. Keep the established default
+	// elsewhere, but use a bounded workspace for Windows tensor parallel.
+	if runtime.GOOS == "windows" {
+		if tp, err := strconv.Atoi(os.Getenv("OLLAMA_MLX_TENSOR_PARALLEL")); err == nil && tp > 1 {
+			return 512
+		}
+	}
+	return defaultChunkSize
 }
 
 // prefillPlan holds the absolute batch ends for models that are sensitive to
@@ -507,6 +524,9 @@ func (t *pipelinedDecoder) forward(token *mlx.Array) *mlx.Array {
 // is in flight before the previous tokens are synchronized.
 func (t *pipelinedDecoder) sample(logits *mlx.Array) sampler.Result {
 	next := t.r.Sampler.Sample([]int{t.slotID}, logits.Squeeze(1))
+	// TP: broadcast rank 0's sampled token before evaluating, so every rank
+	// appends the same token to the shared KV history.
+	next.Token = t.r.syncSampleToken(next.Token)
 	mlx.Scoped(func() {
 		arrays := next.Arrays()
 		for _, layer := range t.caches {

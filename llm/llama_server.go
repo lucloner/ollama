@@ -548,13 +548,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 
 	// GPU layer offloading — only pass if user explicitly set it (non-default).
 	// Default behavior: let llama-server auto-detect via -ngl auto.
-	if launch.opts.NumGPU > 0 {
-		params = append(params, "-ngl", strconv.Itoa(launch.opts.NumGPU))
-	} else if launch.opts.NumGPU == 0 {
-		// Explicit 0 means CPU only
-		params = append(params, "-ngl", "0")
-	}
-	// NumGPU == -1 (default): don't pass -ngl, let llama-server auto-detect
+	params = appendNumGPUArgs(params, launch.opts, launch.embedding, launch.decision)
 
 	// Thread count — only pass if user explicitly set it.
 	// Default behavior: let llama-server auto-detect.
@@ -563,6 +557,8 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	}
 
 	params = appendMainGPUArgs(params, launch.opts)
+
+	params = appendSplitModeArgs(params, launch.modelArch)
 
 	params = appendContextShiftArgs(params, launch.opts, launch.config.ContextShift)
 
@@ -598,9 +594,17 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 func SetupLlamaServerCommandEnv(cmd *exec.Cmd, exe string, gpuLibs []string, extraEnvs map[string]string) {
 	cmd.Env = os.Environ()
 
-	envUpdates := make(map[string]string, len(extraEnvs)+2)
+	envUpdates := make(map[string]string, len(extraEnvs)+4)
 	for k, v := range extraEnvs {
 		envUpdates[k] = v
+	}
+
+	// Preset battle-tested defaults for CUDA NVLink P2P connections and RAM cache limit
+	if _, ok := envUpdates["CUDA_DEVICE_MAX_CONNECTIONS"]; !ok && os.Getenv("CUDA_DEVICE_MAX_CONNECTIONS") == "" {
+		envUpdates["CUDA_DEVICE_MAX_CONNECTIONS"] = "16"
+	}
+	if _, ok := envUpdates["LLAMA_ARG_CACHE_RAM"]; !ok && os.Getenv("LLAMA_ARG_CACHE_RAM") == "" {
+		envUpdates["LLAMA_ARG_CACHE_RAM"] = "8192"
 	}
 
 	libraryPaths := llamaServerLibraryPaths(exe, gpuLibs, envUpdates)
@@ -821,6 +825,88 @@ func appendMainGPUArgs(params []string, opts api.Options) []string {
 	return append(params, "--split-mode", "none", "--main-gpu", strconv.Itoa(*opts.MainGPU))
 }
 
+// tensorSplitUnsupportedArchs lists the architectures llama.cpp refuses to
+// shard with SPLIT_MODE_TENSOR. It mirrors llm_arch_supports_sm_tensor in
+// llama.cpp/src/llama-arch.cpp, keyed by the GGUF architecture name.
+//
+// The launcher sets LLAMA_ARG_SPLIT_MODE=tensor to turn on llama.cpp tensor
+// parallelism. That variable is inherited by every llama-server the process
+// tree spawns, including servers started for architectures that cannot use
+// tensor split, and including requests that arrive from a different ollama
+// client over the shared port. llama.cpp then aborts the load with
+// "LLAMA_SPLIT_MODE_TENSOR not implemented for architecture '...'".
+//
+// Passing --split-mode on the command line overrides the environment
+// variable, so naming the fallback mode here keeps the architectures that
+// support tensor split on it and moves the rest back to layer split.
+var tensorSplitUnsupportedArchs = map[string]bool{
+	"apertus":        true,
+	"bailingmoe3":    true,
+	"bitnet":         true,
+	"bloom":          true,
+	"clover_moe":     true,
+	"deepseek2":      true,
+	"deepseek32":     true,
+	"dots3note":      true,
+	"falcon-h1":      true,
+	"flint":          true,
+	"gemma3n":        true,
+	"glm-dsa":        true,
+	"granitehybrid":  true,
+	"grok":           true,
+	"hy_v4":          true,
+	"hy_v4_flash":    true,
+	"inkling2":       true,
+	"inkling2_loop":  true,
+	"jais":           true,
+	"jamba":          true,
+	"kimi-k3":        true,
+	"kimi-k31":       true,
+	"kimi-linear":    true,
+	"laguna":         true,
+	"limite":         true,
+	"mamba":          true,
+	"mamba2":         true,
+	"mellum":         true,
+	"minicpm3":       true,
+	"minimax-01":     true,
+	"minimax-m2":     true,
+	"minimax-m3":     true,
+	"mistral-large4": true,
+	"mistral4":       true,
+	"mpt":            true,
+	"nemotron_h":     true,
+	"nemotron_h_moe": true,
+	"olmo2":          true,
+	"olmoe":          true,
+	"plamo2":         true,
+	"qwen3tts":       true,
+	"raon1":          true,
+	"refact":         true,
+	"t5":             true,
+	"xing4_0":        true,
+	"zaya1":          true,
+}
+
+// appendSplitModeArgs selects the llama.cpp split mode for a model.
+//
+// The default is whatever llama.cpp uses (layer split), and an explicit
+// main_gpu already forces "none". Only when the launcher asked for tensor
+// split and the architecture cannot use it does this name the fallback, so
+// the command line overrides the inherited LLAMA_ARG_SPLIT_MODE.
+func appendSplitModeArgs(params []string, modelArch string) []string {
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("LLAMA_ARG_SPLIT_MODE")), "tensor") {
+		return params
+	}
+
+	if !tensorSplitUnsupportedArchs[modelArch] {
+		return params
+	}
+
+	slog.Info("architecture does not support tensor split, falling back to layer split", "arch", modelArch)
+	return append(params, "--split-mode", "layer")
+}
+
 func appendMMProjArgs(params []string, launch llamaServerLaunchConfig) []string {
 	if len(launch.projectors) == 0 {
 		return params
@@ -975,6 +1061,58 @@ const (
 	draftTypeEagle3 = "draft-eagle3"
 )
 
+// draftBackendSamplingEnabled reports whether the backend draft sampler may be
+// requested at all.
+//
+// llama.cpp rejects backend sampling under SPLIT_MODE_TENSOR: output logits
+// are sharded across GPUs, so the sampling kernel cannot reduce them across
+// devices. llama-context.cpp's set_sampler erases the sampler and falls back
+// to CPU sampling, leaving a wasted sampler offload attempt and scheduler
+// reserve churn on every speculative init.
+//
+// Backend sampling is opt-in (OLLAMA_SPEC_BACKEND_SAMPLING=1). Sharding a
+// draft model's logits across GPUs saves little compared to the extra
+// round trip of CPU sampling, so the default stays on the CPU path.
+func draftBackendSamplingEnabled(opts api.Options) bool {
+	if opts.MainGPU != nil {
+		// appendMainGPUArgs passes "--split-mode none", which overrides the env var
+		return true
+	}
+	// The runner inherits the parent environment, so an explicitly requested
+	// LLAMA_ARG_SPLIT_MODE=tensor is the one case we can detect from here.
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("LLAMA_ARG_SPLIT_MODE")), "tensor") {
+		return false
+	}
+	return os.Getenv("OLLAMA_SPEC_BACKEND_SAMPLING") == "1"
+}
+
+// appendNumGPUArgs selects the -ngl (GPU layer offload) argument.
+//
+// Embedding and decision models are forced onto the CPU. Their workloads are
+// small and latency-insensitive, and when they share the machine with a
+// large chat model their layers would otherwise be auto-offloaded onto the
+// same GPUs. That fragments the VRAM of a dual-card pair and desyncs it,
+// because the embedding/decision weights are sharded differently from the
+// chat model's. Keeping them on the CPU leaves the paired GPUs intact for
+// the model that actually needs them.
+//
+// Every other model keeps the upstream behavior: pass -ngl only when the
+// user set NumGPU explicitly, and let llama-server auto-detect otherwise.
+func appendNumGPUArgs(params []string, opts api.Options, embedding, decision bool) []string {
+	if embedding || decision {
+		return append(params, "-ngl", "0")
+	}
+	if opts.NumGPU > 0 {
+		return append(params, "-ngl", strconv.Itoa(opts.NumGPU))
+	}
+	if opts.NumGPU == 0 {
+		// Explicit 0 means CPU only
+		return append(params, "-ngl", "0")
+	}
+	// NumGPU == -1 (default): don't pass -ngl, let llama-server auto-detect
+	return params
+}
+
 func appendDraftArgs(params []string, draftType, draftModelPath string, opts api.Options) []string {
 	if draftType == "" && draftModelPath == "" {
 		return params
@@ -987,7 +1125,7 @@ func appendDraftArgs(params []string, draftType, draftModelPath string, opts api
 		params = append(params, "--spec-type", draftType)
 	}
 	params = append(params, "--spec-draft-n-max", strconv.Itoa(opts.DraftNumPredict))
-	if draftType == draftTypeMTP {
+	if draftType == draftTypeMTP && draftBackendSamplingEnabled(opts) {
 		params = append(params, "--spec-draft-backend-sampling")
 	}
 	if draftModelPath != "" {

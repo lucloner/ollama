@@ -73,6 +73,20 @@ func makeSlices(dims []int, slices ...slice) (starts, stops, strides []C.int) {
 	return args[0], args[1], args[2]
 }
 
+// SliceAxis returns a contiguous range along one axis, leaving other axes full.
+func (t *Array) SliceAxis(axis, start, stop int) *Array {
+	dims := t.Dims()
+	if axis < 0 || axis >= len(dims) {
+		panic("SliceAxis: axis out of range")
+	}
+	slices := make([]slice, len(dims))
+	for i := range slices {
+		slices[i] = Slice()
+	}
+	slices[axis] = Slice(start, stop)
+	return t.Slice(slices...)
+}
+
 func (t *Array) Slice(slices ...slice) *Array {
 	starts, stops, strides := makeSlices(t.Dims(), slices...)
 	out := New("SLICE")
