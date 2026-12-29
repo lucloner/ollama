@@ -172,6 +172,9 @@ func resolveContextShift(shift *bool, m *Model) bool {
 	if !canContextShift(m) {
 		return false
 	}
+	if shiftUnsupported(m) {
+		return false
+	}
 	if shift != nil {
 		return *shift
 	}
@@ -191,6 +194,25 @@ func canContextShift(m *Model) bool {
 	return m == nil || len(m.ProjectorPaths) == 0
 }
 
+// shiftUnsupportedFamilies lists architectures whose llama.cpp KV cache cannot
+// shift: M-RoPE models (n_pos_per_embd() == 4) make llama_kv_cache::get_can_shift()
+// return false, so common.cpp disables --context-shift while Ollama would still
+// plan for it and silently truncate prompts (llama_server.go truncating input prompt).
+// These architectures must report shift unsupported even for an explicit shift=true.
+var shiftUnsupportedFamilies = []string{"qwen4exp"}
+
+func shiftUnsupported(m *Model) bool {
+	if m == nil {
+		return false
+	}
+	for _, f := range shiftUnsupportedFamilies {
+		if m.Config.ModelFamily == f || slices.Contains(m.Config.ModelFamilies, f) {
+			return true
+		}
+	}
+	return false
+}
+
 func supportsContextShift(m *Model) bool {
 	if m == nil {
 		return true
@@ -198,6 +220,20 @@ func supportsContextShift(m *Model) bool {
 
 	if m.Config.ModelFamily == "deepseek2" || slices.Contains(m.Config.ModelFamilies, "deepseek2") {
 		return false
+	}
+
+	if shiftUnsupported(m) {
+		return false
+	}
+
+	// Hybrid recurrent architectures (SSM / Mamba / linear attention) maintain recurrent state buffers
+	// that trigger periodic 150MB+ context snapshot serialization during long context prefill.
+	// Context shift is disabled by default for these architectures to eliminate write-to-disk pauses.
+	hybridRecurrentFamilies := []string{"qwen35", "qwen35moe", "qwen3next", "mamba", "falcon-mamba"}
+	for _, f := range hybridRecurrentFamilies {
+		if m.Config.ModelFamily == f || slices.Contains(m.Config.ModelFamilies, f) {
+			return false
+		}
 	}
 
 	return true
@@ -1219,9 +1255,7 @@ func disableMmapDefaultReason(goos string, opts api.Options, gpus []ml.DeviceInf
 	if opts.NumGPU == 0 || len(gpus) == 0 || allDevicesLibrary(gpus, "cpu") {
 		return "cpu"
 	}
-	if goos == "windows" && hasDeviceLibrary(gpus, "cuda") {
-		return "windows_cuda"
-	}
+	// Note: Windows CUDA supports mmap. Removing the legacy windows_cuda disable avoids slow 34s-106s cold load degradation.
 	if hasDeviceLibrary(gpus, "metal") {
 		if opts.NumGPU > 0 && blockCount > 0 && uint64(opts.NumGPU) < blockCount+1 {
 			return "metal_partial_offload"

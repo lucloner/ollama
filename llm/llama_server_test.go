@@ -2255,10 +2255,11 @@ func TestAppendMainGPUArgs(t *testing.T) {
 
 func TestAppendSplitModeArgs(t *testing.T) {
 	tests := []struct {
-		name      string
-		env       string
-		modelArch string
-		want      []string
+		name       string
+		env        string
+		modelArch  string
+		forceLayer bool
+		want       []string
 	}{
 		{
 			name:      "no tensor request leaves the default split mode",
@@ -2289,6 +2290,79 @@ func TestAppendSplitModeArgs(t *testing.T) {
 			modelArch: "inkling2_loop",
 			want:      []string{"base"},
 		},
+		{
+			name:      "tensor request on glm4moelite falls back to layer",
+			env:       "tensor",
+			modelArch: "glm4moelite",
+			want:      []string{"base", "--split-mode", "layer"},
+		},
+		{
+			name:      "tensor request on olmo3 falls back to layer",
+			env:       "tensor",
+			modelArch: "olmo3",
+			want:      []string{"base", "--split-mode", "layer"},
+		},
+		{
+			name:      "tensor request on nemotron_h_omni falls back to layer",
+			env:       "tensor",
+			modelArch: "nemotron_h_omni",
+			want:      []string{"base", "--split-mode", "layer"},
+		},
+		{
+			name:      "tensor request on quark falls back to layer",
+			env:       "tensor",
+			modelArch: "quark",
+			want:      []string{"base", "--split-mode", "layer"},
+		},
+		{
+			name:      "tensor request on cohere_asr_v2 falls back to layer",
+			env:       "tensor",
+			modelArch: "cohere_asr_v2",
+			want:      []string{"base", "--split-mode", "layer"},
+		},
+		{
+			name:      "tensor request on nemochonk falls back to layer",
+			env:       "tensor",
+			modelArch: "nemochonk",
+			want:      []string{"base", "--split-mode", "layer"},
+		},
+		{
+			name:      "tensor request on qwen4exp stays on tensor",
+			env:       "tensor",
+			modelArch: "qwen4exp",
+			want:      []string{"base"},
+		},
+		{
+			name:      "muse-glimmer always requests the layer split",
+			env:       "tensor",
+			modelArch: "muse-glimmer",
+			want:      []string{"base", "--split-mode", "layer"},
+		},
+		{
+			name:      "muse-spark always requests the layer split",
+			env:       "tensor",
+			modelArch: "muse-spark",
+			want:      []string{"base", "--split-mode", "layer"},
+		},
+		{
+			name:      "dflash always requests the layer split",
+			env:       "tensor",
+			modelArch: "dflash",
+			want:      []string{"base", "--split-mode", "layer"},
+		},
+		{
+			name:       "out of memory retry forces layer split without the env",
+			modelArch:  "qwen35",
+			forceLayer: true,
+			want:       []string{"base", "--split-mode", "layer"},
+		},
+		{
+			name:       "out of memory retry forces layer split even on a tensor arch",
+			env:        "tensor",
+			modelArch:  "qwen3",
+			forceLayer: true,
+			want:       []string{"base", "--split-mode", "layer"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -2300,7 +2374,7 @@ func TestAppendSplitModeArgs(t *testing.T) {
 				os.Unsetenv("LLAMA_ARG_SPLIT_MODE")
 			}
 
-			got := appendSplitModeArgs([]string{"base"}, tt.modelArch)
+			got := appendSplitModeArgs([]string{"base"}, tt.modelArch, tt.forceLayer)
 			if !slices.Equal(got, tt.want) {
 				t.Fatalf("appendSplitModeArgs = %v, want %v", got, tt.want)
 			}
@@ -2667,6 +2741,78 @@ func TestShouldRetryMMProjCPUOffload(t *testing.T) {
 				t.Fatalf("shouldRetryMMProjCPUOffload = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestLlamaServerGPUFallbackLadder(t *testing.T) {
+	t.Setenv("LLAMA_ARG_SPLIT_MODE", "tensor")
+
+	s := &llamaServerRunner{launch: llamaServerLaunchConfig{
+		modelArch:   "qwen3",
+		modelLayers: 64,
+		gpus:        []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}}, {DeviceID: ml.DeviceID{Library: "CUDA"}}},
+	}}
+
+	// tensor split -> layer split, then -ngl half, quarter, 0
+	want := []struct {
+		forceLayer bool
+		forceNGL   int
+		ok         bool
+	}{
+		{true, 0, true},
+		{true, 32, true},
+		{true, 16, true},
+		{true, 0, true},
+		{true, 0, false},
+	}
+	for i, w := range want {
+		next, ok := s.nextGPUFallback()
+		if ok != w.ok {
+			t.Fatalf("step %d: nextGPUFallback ok = %v, want %v", i, ok, w.ok)
+		}
+		if !ok {
+			continue
+		}
+		if next.forceSplitLayer != w.forceLayer || next.forceNumGPU != w.forceNGL {
+			t.Fatalf("step %d: nextGPUFallback = (layer=%v, ngl=%d), want (layer=%v, ngl=%d)",
+				i, next.forceSplitLayer, next.forceNumGPU, w.forceLayer, w.forceNGL)
+		}
+		s.launch = next
+	}
+}
+
+func TestLlamaServerGPUFallbackNotTakenOnCpuCappedModels(t *testing.T) {
+	s := &llamaServerRunner{launch: llamaServerLaunchConfig{modelArch: "qwen3", modelLayers: 64}}
+	if s.shouldRetryGPUFallback(errors.New("llama-server reported out-of-memory during startup: out of memory")) == false {
+		t.Fatal("expected OOM to allow a fallback retry")
+	}
+
+	s = &llamaServerRunner{launch: llamaServerLaunchConfig{modelArch: "bert", modelLayers: 12, embedding: true}}
+	if s.shouldRetryGPUFallback(errors.New("out of memory")) {
+		t.Fatal("embedding models already run on CPU, no fallback expected")
+	}
+
+	s = &llamaServerRunner{launch: llamaServerLaunchConfig{modelArch: "qwen3", modelLayers: 0}}
+	if s.shouldRetryGPUFallback(errors.New("out of memory")) == false {
+		t.Fatal("expected OOM to allow a fallback retry")
+	}
+	if _, ok := s.nextGPUFallback(); ok {
+		t.Fatal("expected no fallback step when the layer count is unknown")
+	}
+}
+
+func TestAppendNumGPUArgsFor(t *testing.T) {
+	launch := llamaServerLaunchConfig{opts: api.DefaultOptions()}
+	if got := appendNumGPUArgsFor(launch, []string{"base"}); !slices.Equal(got, []string{"base"}) {
+		t.Fatalf("appendNumGPUArgsFor = %v, want [base]", got)
+	}
+	launch.forceNumGPU = 16
+	if got := appendNumGPUArgsFor(launch, []string{"base"}); !slices.Equal(got, []string{"base"}) {
+		t.Fatalf("appendNumGPUArgsFor ignored fallback without useForceNumGPU = %v", got)
+	}
+	launch.useForceNumGPU = true
+	if got := appendNumGPUArgsFor(launch, []string{"base"}); !slices.Equal(got, []string{"base", "-ngl", "16"}) {
+		t.Fatalf("appendNumGPUArgsFor = %v, want [base -ngl 16]", got)
 	}
 }
 

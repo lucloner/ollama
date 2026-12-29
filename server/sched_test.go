@@ -1012,12 +1012,22 @@ func TestResolveContextShift(t *testing.T) {
 		{name: "unset defaults to shift", want: true},
 		{name: "unset deepseek2 disables shift", model: &Model{Config: model.ConfigV2{ModelFamily: "deepseek2"}}, want: false},
 		{name: "unset deepseek2 family disables shift", model: &Model{Config: model.ConfigV2{ModelFamilies: []string{"llama", "deepseek2"}}}, want: false},
+		{name: "unset qwen35 disables shift", model: &Model{Config: model.ConfigV2{ModelFamily: "qwen35"}}, want: false},
+		{name: "unset qwen35moe disables shift", model: &Model{Config: model.ConfigV2{ModelFamily: "qwen35moe"}}, want: false},
 		{name: "explicit false disables shift", shift: &falseValue, want: false},
 		{name: "explicit false disables shift for deepseek2", shift: &falseValue, model: &Model{Config: model.ConfigV2{ModelFamily: "deepseek2"}}, want: false},
+		{name: "explicit false disables shift for qwen35", shift: &falseValue, model: &Model{Config: model.ConfigV2{ModelFamily: "qwen35"}}, want: false},
 		{name: "explicit true enables shift", shift: &trueValue, want: true},
 		{name: "explicit true enables shift for deepseek2", shift: &trueValue, model: &Model{Config: model.ConfigV2{ModelFamily: "deepseek2"}}, want: true},
 		{name: "unset projector model disables shift", model: &Model{ProjectorPaths: []string{"mmproj"}}, want: false},
 		{name: "explicit true projector model disables shift", shift: &trueValue, model: &Model{ProjectorPaths: []string{"mmproj"}}, want: false},
+		{name: "explicit true enables shift for qwen35", shift: &trueValue, model: &Model{Config: model.ConfigV2{ModelFamily: "qwen35"}}, want: true},
+		{name: "unset qwen4exp disables shift", model: &Model{Config: model.ConfigV2{ModelFamily: "qwen4exp"}}, want: false},
+		{name: "explicit false disables shift for qwen4exp", shift: &falseValue, model: &Model{Config: model.ConfigV2{ModelFamily: "qwen4exp"}}, want: false},
+		{name: "explicit true disables shift for qwen4exp", shift: &trueValue, model: &Model{Config: model.ConfigV2{ModelFamily: "qwen4exp"}}, want: false},
+		{name: "unset qwen4exp family disables shift", model: &Model{Config: model.ConfigV2{ModelFamilies: []string{"llama", "qwen4exp"}}}, want: false},
+		{name: "explicit true enables shift for llama", shift: &trueValue, model: &Model{Config: model.ConfigV2{ModelFamily: "llama"}}, want: true},
+		{name: "unset llama keeps shift", model: &Model{Config: model.ConfigV2{ModelFamily: "llama"}}, want: true},
 	}
 
 	for _, tt := range tests {
@@ -1031,6 +1041,7 @@ func TestLaunchContextShift(t *testing.T) {
 	trueValue := true
 	falseValue := false
 	deepseek2 := &Model{Config: model.ConfigV2{ModelFamily: "deepseek2"}}
+	qwen4exp := &Model{Config: model.ConfigV2{ModelFamily: "qwen4exp"}}
 	vision := &Model{ProjectorPaths: []string{"mmproj"}}
 
 	tests := []struct {
@@ -1047,6 +1058,8 @@ func TestLaunchContextShift(t *testing.T) {
 		{name: "unset deepseek2 launches without shift", model: deepseek2, want: false},
 		{name: "explicit false deepseek2 launches without shift", shift: &falseValue, model: deepseek2, want: false},
 		{name: "explicit true deepseek2 launches with shift", shift: &trueValue, model: deepseek2, want: true},
+		{name: "unset qwen4exp launches without shift", model: qwen4exp, want: false},
+		{name: "explicit true qwen4exp launches without shift", shift: &trueValue, model: qwen4exp, want: false},
 	}
 
 	for _, tt := range tests {
@@ -1893,11 +1906,10 @@ func TestDisableMmapDefaultReason(t *testing.T) {
 			want: "cpu",
 		},
 		{
-			name: "windows cuda disables mmap",
+			name: "windows cuda keeps default mmap enabled",
 			goos: "windows",
 			opts: api.Options{Runner: api.Runner{NumGPU: -1}},
 			gpus: []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}}},
-			want: "windows_cuda",
 		},
 		{
 			name:       "metal partial offload disables mmap",

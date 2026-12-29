@@ -194,6 +194,7 @@ type llamaServerRunner struct {
 	launch                  llamaServerLaunchConfig
 	output                  *memoryParsingWriter
 	mmprojOffloadOOMRetried bool
+	gpuFallbackRetried      int
 
 	specialOnce sync.Once
 	special     *specialTokens
@@ -217,6 +218,12 @@ type llamaServerLaunchConfig struct {
 	gpuLibs              []string
 	extraEnvs            map[string]string
 	forceNoMMProjOffload bool
+
+	// OOM fallbacks: force the layer split (so llama.cpp --fit can place the
+	// rest on the CPU) and/or pin -ngl to a smaller number of GPU layers.
+	forceSplitLayer bool
+	useForceNumGPU  bool
+	forceNumGPU     int
 }
 
 func newLlamaServerHTTPClient() *http.Client {
@@ -548,7 +555,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 
 	// GPU layer offloading — only pass if user explicitly set it (non-default).
 	// Default behavior: let llama-server auto-detect via -ngl auto.
-	params = appendNumGPUArgs(params, launch.opts, launch.embedding, launch.decision)
+	params = appendNumGPUArgsFor(launch, params)
 
 	// Thread count — only pass if user explicitly set it.
 	// Default behavior: let llama-server auto-detect.
@@ -558,7 +565,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 
 	params = appendMainGPUArgs(params, launch.opts)
 
-	params = appendSplitModeArgs(params, launch.modelArch)
+	params = appendSplitModeArgs(params, launch.modelArch, launch.forceSplitLayer)
 
 	params = appendContextShiftArgs(params, launch.opts, launch.config.ContextShift)
 
@@ -840,52 +847,66 @@ func appendMainGPUArgs(params []string, opts api.Options) []string {
 // variable, so naming the fallback mode here keeps the architectures that
 // support tensor split on it and moves the rest back to layer split.
 var tensorSplitUnsupportedArchs = map[string]bool{
-	"apertus":        true,
-	"bailingmoe3":    true,
-	"bitnet":         true,
-	"bloom":          true,
-	"clover_moe":     true,
-	"deepseek2":      true,
-	"deepseek32":     true,
-	"dots3note":      true,
-	"falcon-h1":      true,
-	"flint":          true,
-	"gemma3n":        true,
-	"glm-dsa":        true,
-	"granitehybrid":  true,
-	"grok":           true,
-	"hy_v4":          true,
-	"hy_v4_flash":    true,
-	"inkling2":       true,
-	"inkling2_loop":  true,
-	"jais":           true,
-	"jamba":          true,
-	"kimi-k3":        true,
-	"kimi-k31":       true,
-	"kimi-linear":    true,
-	"laguna":         true,
-	"limite":         true,
-	"mamba":          true,
-	"mamba2":         true,
-	"mellum":         true,
-	"minicpm3":       true,
-	"minimax-01":     true,
-	"minimax-m2":     true,
-	"minimax-m3":     true,
-	"mistral-large4": true,
-	"mistral4":       true,
-	"mpt":            true,
-	"nemotron_h":     true,
-	"nemotron_h_moe": true,
-	"olmo2":          true,
-	"olmoe":          true,
-	"plamo2":         true,
-	"qwen3tts":       true,
-	"raon1":          true,
-	"refact":         true,
-	"t5":             true,
-	"xing4_0":        true,
-	"zaya1":          true,
+	"apertus":         true,
+	"bailingmoe3":     true,
+	"bitnet":          true,
+	"bloom":           true,
+	"clover_moe":      true,
+	"cohere_asr_v2":   true,
+	"deepseek2":       true,
+	"deepseek32":      true,
+	"dflash":          true,
+	"dots3note":       true,
+	"falcon-h1":       true,
+	"flint":           true,
+	"gemma3n":         true,
+	"glm-dsa":         true,
+	"glm4moelite":     true,
+	"granitehybrid":   true,
+	"grok":            true,
+	"hy_v4":           true,
+	"hy_v4_flash":     true,
+	"inkling2":        true,
+	"inkling2_loop":   true,
+	"jais":            true,
+	"jamba":           true,
+	"kimi-k3":         true,
+	"kimi-k31":        true,
+	"kimi-linear":     true,
+	"laguna":          true,
+	"limite":          true,
+	"mamba":           true,
+	"mamba2":          true,
+	"mellum":          true,
+	"minicpm3":        true,
+	"minimax-01":      true,
+	"minimax-m2":      true,
+	"minimax-m3":      true,
+	"mistral-large4":  true,
+	"mistral4":        true,
+	"mpt":             true,
+	"muse-glimmer":    true,
+	"muse-spark":      true,
+	"nemochonk":       true,
+	"nemotron_h":      true,
+	"nemotron_h_moe":  true,
+	"nemotron_h_omni": true,
+	"olmo2":           true,
+	"olmo3":           true,
+	"olmoe":           true,
+	"plamo2":          true,
+	"quark":           true,
+	"qwen3tts":        true,
+	"raon1":           true,
+	"refact":          true,
+	"t5":              true,
+	"xing4_0":         true,
+	"zaya1":           true,
+}
+
+// tensorSplitRequested reports whether the launcher asked for tensor split.
+func tensorSplitRequested() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("LLAMA_ARG_SPLIT_MODE")), "tensor")
 }
 
 // appendSplitModeArgs selects the llama.cpp split mode for a model.
@@ -894,8 +915,17 @@ var tensorSplitUnsupportedArchs = map[string]bool{
 // main_gpu already forces "none". Only when the launcher asked for tensor
 // split and the architecture cannot use it does this name the fallback, so
 // the command line overrides the inherited LLAMA_ARG_SPLIT_MODE.
-func appendSplitModeArgs(params []string, modelArch string) []string {
-	if !strings.EqualFold(strings.TrimSpace(os.Getenv("LLAMA_ARG_SPLIT_MODE")), "tensor") {
+//
+// forceLayer is the out-of-memory retry: llama.cpp cannot fit params to the
+// free device memory under SPLIT_MODE_TENSOR (common_fit_params aborts), so
+// dropping to layer split is what lets it spill the missing layers to the CPU.
+func appendSplitModeArgs(params []string, modelArch string, forceLayer bool) []string {
+	if forceLayer {
+		slog.Info("retrying with layer split after out-of-memory", "arch", modelArch)
+		return append(params, "--split-mode", "layer")
+	}
+
+	if !tensorSplitRequested() {
 		return params
 	}
 
@@ -1111,6 +1141,15 @@ func appendNumGPUArgs(params []string, opts api.Options, embedding, decision boo
 	}
 	// NumGPU == -1 (default): don't pass -ngl, let llama-server auto-detect
 	return params
+}
+
+// appendNumGPUArgsFor applies the low-VRAM retry override on top of
+// appendNumGPUArgs: an explicit -ngl after a startup out-of-memory.
+func appendNumGPUArgsFor(launch llamaServerLaunchConfig, params []string) []string {
+	if launch.useForceNumGPU {
+		return append(params, "-ngl", strconv.Itoa(launch.forceNumGPU))
+	}
+	return appendNumGPUArgs(params, launch.opts, launch.embedding, launch.decision)
 }
 
 func appendDraftArgs(params []string, draftType, draftModelPath string, opts api.Options) []string {
@@ -1374,17 +1413,22 @@ func imageTokenServerArgs(modelArch string) []string {
 func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, _ bool) ([]ml.DeviceID, error) {
 	slog.Info("loading model via llama-server", "model", s.modelPath)
 
-	if err := s.WaitUntilRunning(ctx); err != nil {
-		retried, retryErr := s.retryWithMMProjCPUOffload(err)
+	loadErr := s.WaitUntilRunning(ctx)
+	for loadErr != nil {
+		retried, retryErr := s.retryWithMMProjCPUOffload(loadErr)
 		if retryErr != nil {
 			return nil, retryErr
 		}
 		if !retried {
-			return nil, err
+			retried, retryErr = s.retryWithGPUFallback(loadErr)
+			if retryErr != nil {
+				return nil, retryErr
+			}
 		}
-		if err := s.WaitUntilRunning(ctx); err != nil {
-			return nil, fmt.Errorf("llama-server startup failed after projector CPU offload retry: %w", err)
+		if !retried {
+			return nil, loadErr
 		}
+		loadErr = s.WaitUntilRunning(ctx)
 	}
 	if err := s.removeSplitDirs(); err != nil {
 		slog.Debug("split GGUF alias cleanup deferred until runner shutdown", "error", err)
@@ -1429,6 +1473,81 @@ func (s *llamaServerRunner) retryWithMMProjCPUOffload(loadErr error) (bool, erro
 
 	if err := s.startProcess(); err != nil {
 		return false, fmt.Errorf("llama-server startup failed before projector CPU offload retry: %w; error starting retry: %v", loadErr, err)
+	}
+	return true, nil
+}
+
+// maxGPUFallbackRetries bounds the startup out-of-memory fallback ladder so a
+// model that cannot fit even on the CPU fails with the original error instead
+// of looping.
+const maxGPUFallbackRetries = 4
+
+func (s *llamaServerRunner) shouldRetryGPUFallback(err error) bool {
+	if err == nil || !IsOutOfMemory(err) || s.gpuFallbackRetried >= maxGPUFallbackRetries {
+		return false
+	}
+	// Embedding and decision models already run on the CPU (-ngl 0).
+	return !s.launch.embedding && !s.launch.decision
+}
+
+// nextGPUFallback returns the next smaller-footprint launch config after a
+// startup out-of-memory:
+//  1. drop tensor split to layer split — llama.cpp's --fit is unavailable
+//     under SPLIT_MODE_TENSOR, so layer split is what lets it spill the layers
+//     that do not fit onto the CPU;
+//  2. then pin -ngl to a decreasing number of GPU layers (half the total, then
+//     a quarter, then 0 = CPU only). --fit refuses to run once -ngl is set, so
+//     the pinned count is applied as-is and the remaining layers stay on CPU.
+func (s *llamaServerRunner) nextGPUFallback() (llamaServerLaunchConfig, bool) {
+	l := s.launch
+	if !l.forceSplitLayer && len(l.gpus) > 1 && tensorSplitRequested() && !tensorSplitUnsupportedArchs[l.modelArch] {
+		l.forceSplitLayer = true
+		return l, true
+	}
+
+	total := int(l.modelLayers)
+	if total <= 0 {
+		return l, false
+	}
+	if !l.useForceNumGPU {
+		l.useForceNumGPU = true
+		l.forceNumGPU = total / 2
+		return l, true
+	}
+	switch {
+	case l.forceNumGPU > total/4:
+		l.forceNumGPU = total / 4
+	case l.forceNumGPU > 0:
+		l.forceNumGPU = 0
+	default:
+		return l, false
+	}
+	return l, true
+}
+
+func (s *llamaServerRunner) retryWithGPUFallback(loadErr error) (bool, error) {
+	if !s.shouldRetryGPUFallback(loadErr) {
+		return false, nil
+	}
+	next, ok := s.nextGPUFallback()
+	if !ok {
+		return false, nil
+	}
+
+	slog.Warn("llama-server startup failed out of memory; retrying with a smaller GPU footprint",
+		"model", s.modelPath, "error", loadErr,
+		"split_mode_layer", next.forceSplitLayer, "force_ngl", next.forceNumGPU,
+		"try", s.gpuFallbackRetried+1)
+	s.launch = next
+	s.gpuFallbackRetried++
+
+	if err := s.stopProcess(); err != nil {
+		return false, fmt.Errorf("llama-server startup failed before GPU fallback retry: %w; error stopping failed process: %v", loadErr, err)
+	}
+	s.resetLoadAccounting()
+
+	if err := s.startProcess(); err != nil {
+		return false, fmt.Errorf("llama-server startup failed before GPU fallback retry: %w; error starting retry: %v", loadErr, err)
 	}
 	return true, nil
 }
